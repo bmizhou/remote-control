@@ -237,40 +237,52 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
 }
 
 pub fn sync() {
-    STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let Some(st) = guard.as_mut() else { return };
+    let params = STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else { return None };
+        let st = guard.as_mut()?;
         let active = window::is_single_window()
             && !window::fullscreen()
             && unsafe { IsWindowVisible(st.owner).as_bool() && !IsIconic(st.owner).as_bool() };
         if !active {
-            unsafe {
-                let _ = KillTimer(Some(st.bar), TIMER_HIDE);
-                let _ = ShowWindow(st.bar, SW_HIDE);
-                let _ = ShowWindow(st.lip, SW_HIDE);
-            }
-            return;
+            return Some((false, st.bar, st.lip, false, 0, 0, 0, 0, 0));
         }
         if st.pinned {
             st.hidden = false;
-            unsafe { let _ = KillTimer(Some(st.bar), TIMER_HIDE); }
         }
         let (x, y, bw, bh, dpi) = bar_rect_screen(st);
-        if st.hidden {
-            unsafe { let _ = ShowWindow(st.bar, SW_HIDE); }
-            let lh = px_for(dpi, LIP_HIT_H);
-            paint_lip(st.lip, x, y, bw, lh, dpi);
-            unsafe {
-                let _ = SetWindowPos(st.lip, Some(HWND_TOP), x, y, bw, lh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
+        let hidden = st.hidden;
+        if hidden {
+            paint_lip(st.lip, x, y, bw, px_for(dpi, LIP_HIT_H), dpi);
         } else {
-            unsafe { let _ = ShowWindow(st.lip, SW_HIDE); }
             paint_bar(st, x, y, bw, bh, dpi);
-            unsafe {
-                let _ = SetWindowPos(st.bar, Some(HWND_TOP), x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
         }
+        Some((true, st.bar, st.lip, hidden, x, y, bw, bh, dpi))
     });
+    let Some((active, bar, lip, hidden, x, y, bw, bh, dpi)) = params else { return };
+    if !active {
+        unsafe {
+            let _ = KillTimer(Some(bar), TIMER_HIDE);
+            let _ = ShowWindow(bar, SW_HIDE);
+            let _ = ShowWindow(lip, SW_HIDE);
+        }
+        return;
+    }
+    if hidden {
+        let lh = px_for(dpi, LIP_HIT_H);
+        unsafe {
+            let _ = ShowWindow(bar, SW_HIDE);
+            let _ = SetWindowPos(lip, Some(HWND_TOP), x, y, bw, lh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    } else {
+        let is_pinned = STATE.with(|cell| cell.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.pinned)).unwrap_or(true));
+        unsafe {
+            if is_pinned {
+                let _ = KillTimer(Some(bar), TIMER_HIDE);
+            }
+            let _ = ShowWindow(lip, SW_HIDE);
+            let _ = SetWindowPos(bar, Some(HWND_TOP), x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
 }
 
 pub fn follow() {
@@ -712,32 +724,42 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MBUTTONDOWN => {
             let mut pt = POINT::default();
             unsafe { let _ = GetCursorPos(&mut pt); }
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.mid_dragging = true;
-                    st.mid_start_x = pt.x;
-                    st.mid_start_ratio = st.ratio;
-                    unsafe {
-                        let _ = KillTimer(Some(st.bar), TIMER_HIDE);
-                        let _ = SetCapture(hwnd);
-                    }
-                }
+            let bar_hwnd = STATE.with(|cell| {
+                let Ok(mut g) = cell.try_borrow_mut() else { return None };
+                let st = g.as_mut()?;
+                st.mid_dragging = true;
+                st.mid_start_x = pt.x;
+                st.mid_start_ratio = st.ratio;
+                Some(st.bar)
             });
+            if let Some(bar) = bar_hwnd {
+                unsafe {
+                    let _ = KillTimer(Some(bar), TIMER_HIDE);
+                    let _ = SetCapture(hwnd);
+                }
+            }
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            let mut save = None;
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut()
-                    && st.mid_dragging
-                {
-                    st.mid_dragging = false;
-                    save = Some((st.pinned, st.ratio));
-                    unsafe { let _ = ReleaseCapture(); }
-                    schedule_hide(st);
+            let released = STATE.with(|cell| {
+                let Ok(mut g) = cell.try_borrow_mut() else { return None };
+                let st = g.as_mut()?;
+                if !st.mid_dragging {
+                    return None;
                 }
+                st.mid_dragging = false;
+                Some((st.pinned, st.ratio))
             });
-            if let Some((pinned, ratio)) = save {
+            if let Some((pinned, ratio)) = released {
+                // ReleaseCapture synchronously fires WM_CAPTURECHANGED, which also borrows STATE.
+                unsafe { let _ = ReleaseCapture(); }
+                STATE.with(|cell| {
+                    if let Ok(g) = cell.try_borrow()
+                        && let Some(st) = g.as_ref()
+                    {
+                        schedule_hide(st);
+                    }
+                });
                 save_prefs(pinned, ratio);
             }
             sync();
@@ -767,7 +789,9 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_CAPTURECHANGED => {
             STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
+                if let Ok(mut g) = cell.try_borrow_mut()
+                    && let Some(st) = g.as_mut()
+                {
                     st.mid_dragging = false;
                     schedule_hide(st);
                 }

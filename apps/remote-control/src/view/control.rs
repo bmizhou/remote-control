@@ -340,6 +340,14 @@ pub(super) fn spawn_ctrl_read(
                 Msg::Windows { list } => {
                     window::set_remote_windows(list);
                 }
+                #[cfg(windows)]
+                Msg::AppIcon { app_key, png } => {
+                    window::set_app_icon(app_key, png);
+                }
+                #[cfg(windows)]
+                Msg::WindowCaptureState { hwnd, active_mode, requested_mode, src_w, src_h } => {
+                    window::on_single_window_capture_state(hwnd, active_mode, requested_mode, src_w, src_h);
+                }
                 Msg::LockState { locked, can_unlock } => {
                     window::set_remote_lock_state(locked, can_unlock);
                     toolbar::refresh();

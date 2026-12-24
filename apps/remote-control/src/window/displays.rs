@@ -24,6 +24,32 @@ struct VdisplayMemoryState {
     owned: Vec<crate::proto::VdisplayMemoryEntry>,
 }
 
+/// Active single-window capture state synced with the host (`Msg::WindowCaptureState`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingleWindowState {
+    pub hwnd: u64,
+    pub app_key: String,
+    pub requested_mode: u8,
+    pub active_mode: u8,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub local_ime: bool,
+}
+
+impl Default for SingleWindowState {
+    fn default() -> Self {
+        Self {
+            hwnd: 0,
+            app_key: String::new(),
+            requested_mode: crate::proto::WIN_CAP_AUTO,
+            active_mode: crate::proto::WIN_CAP_AUTO,
+            src_w: 0,
+            src_h: 0,
+            local_ime: false,
+        }
+    }
+}
+
 struct DisplayState {
     /// The host's displays: (streamed index, full list), from its latest list.
     monitors: Mutex<(usize, Vec<MonitorDesc>)>,
@@ -31,6 +57,10 @@ struct DisplayState {
     no_display: AtomicBool,
     /// Visible top-level windows reported by the host (on-demand when the display menu opens).
     remote_windows: Mutex<Vec<WindowDesc>>,
+    /// Single-window mode state (hwnd == 0 means full desktop mode).
+    single_window: Mutex<SingleWindowState>,
+    /// Cached PNG app icons pushed by the host (`Msg::AppIcon`), keyed by `app_key`.
+    app_icons: Mutex<HashMap<String, Vec<u8>>>,
     /// Host virtual display driver status (`VDRIVER_*`, error message).
     vdriver: Mutex<(u8, String)>,
     /// Last virtual display error sent by host (`Msg::VirtualDisplayError`).
@@ -45,6 +75,16 @@ impl DisplayState {
             monitors: Mutex::new((0, Vec::new())),
             no_display: AtomicBool::new(false),
             remote_windows: Mutex::new(Vec::new()),
+            single_window: Mutex::new(SingleWindowState {
+                hwnd: 0,
+                app_key: String::new(),
+                requested_mode: crate::proto::WIN_CAP_AUTO,
+                active_mode: crate::proto::WIN_CAP_AUTO,
+                src_w: 0,
+                src_h: 0,
+                local_ime: false,
+            }),
+            app_icons: Mutex::new(HashMap::new()),
             vdriver: Mutex::new((VDRIVER_NOT_INSTALLED, String::new())),
             vdisp_err: Mutex::new(None),
             vdisp_memory: Mutex::new(VdisplayMemoryState { supported: false, owned: Vec::new() }),
@@ -343,6 +383,127 @@ pub fn request_remote_windows(on: bool) {
 
 pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
     send_ctrl(Msg::MoveWindowToMonitor { hwnd, monitor: monitor.min(255) as u8 });
+}
+
+pub fn single_window_state() -> SingleWindowState {
+    let win = crate::window::current_instance();
+    win.displays.roster.single_window.lock().unwrap().clone()
+}
+
+pub fn is_single_window() -> bool {
+    let win = crate::window::current_instance();
+    win.displays.roster.single_window.lock().unwrap().hwnd != 0
+}
+
+pub fn local_ime_enabled() -> bool {
+    let win = crate::window::current_instance();
+    let sw = win.displays.roster.single_window.lock().unwrap();
+    sw.hwnd != 0 && sw.local_ime
+}
+
+pub fn set_local_ime(on: bool) {
+    let win = crate::window::current_instance();
+    win.displays.roster.single_window.lock().unwrap().local_ime = on;
+    crate::toolbar::refresh();
+}
+
+pub fn set_app_icon(app_key: String, png: Vec<u8>) {
+    let win = crate::window::current_instance();
+    let matches_active = {
+        let mut icons = win.displays.roster.app_icons.lock().unwrap();
+        icons.insert(app_key.clone(), png);
+        let sw = win.displays.roster.single_window.lock().unwrap();
+        sw.hwnd != 0 && sw.app_key == app_key
+    };
+    if matches_active {
+        let h = super::hwnd();
+        if !h.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(h),
+                    super::WM_APP_SINGLE_WINDOW,
+                    windows::Win32::Foundation::WPARAM(2),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+pub fn app_icon(app_key: &str) -> Option<Vec<u8>> {
+    let win = crate::window::current_instance();
+    win.displays.roster.app_icons.lock().unwrap().get(app_key).cloned()
+}
+
+pub fn focus_remote_window(hwnd_raw: u64, app_key: String, mode: u8) {
+    if hwnd_raw == 0 {
+        exit_single_window();
+        return;
+    }
+    let mode = if mode <= crate::proto::WIN_CAP_CROP { mode } else { crate::proto::WIN_CAP_AUTO };
+    let win = crate::window::current_instance();
+    {
+        let mut sw = win.displays.roster.single_window.lock().unwrap();
+        sw.app_key = app_key;
+        sw.requested_mode = mode;
+    }
+    send_ctrl(Msg::FocusWindowEx { hwnd: hwnd_raw, mode });
+}
+
+pub fn set_single_window_mode(mode: u8) {
+    let mode = if mode <= crate::proto::WIN_CAP_CROP { mode } else { crate::proto::WIN_CAP_AUTO };
+    let win = crate::window::current_instance();
+    let hwnd_raw = {
+        let mut sw = win.displays.roster.single_window.lock().unwrap();
+        sw.requested_mode = mode;
+        sw.hwnd
+    };
+    if hwnd_raw != 0 {
+        send_ctrl(Msg::FocusWindowEx { hwnd: hwnd_raw, mode });
+    }
+}
+
+pub fn exit_single_window() {
+    send_ctrl(Msg::FocusWindowEx { hwnd: 0, mode: crate::proto::WIN_CAP_AUTO });
+}
+
+/// Applies host-reported `Msg::WindowCaptureState` and notifies the UI thread
+/// to switch frameless mode, aspect ratio, saved dimensions, taskbar icon, and top floating bar.
+pub fn on_single_window_capture_state(hwnd_raw: u64, active_mode: u8, requested_mode: u8, src_w: u32, src_h: u32) {
+    let win = crate::window::current_instance();
+    let (was_active, app_key_changed) = {
+        let mut sw = win.displays.roster.single_window.lock().unwrap();
+        let was = sw.hwnd != 0;
+        let prev_hwnd = sw.hwnd;
+        sw.hwnd = hwnd_raw;
+        sw.active_mode = active_mode;
+        sw.requested_mode = requested_mode;
+        sw.src_w = src_w;
+        sw.src_h = src_h;
+        if hwnd_raw == 0 {
+            sw.app_key.clear();
+            sw.local_ime = false;
+        } else if sw.app_key.is_empty() {
+            if let Some(desc) = win.displays.roster.remote_windows.lock().unwrap().iter().find(|w| w.hwnd == hwnd_raw) {
+                sw.app_key = desc.app_key.clone();
+            }
+        }
+        (was, prev_hwnd != hwnd_raw)
+    };
+    let now_active = hwnd_raw != 0;
+    let h = super::hwnd();
+    if !h.is_invalid() {
+        let flag = if was_active != now_active || app_key_changed { 1usize } else { 0usize };
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(h),
+                super::WM_APP_SINGLE_WINDOW,
+                windows::Win32::Foundation::WPARAM(flag),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+    crate::toolbar::refresh();
 }
 
 pub(crate) fn can_switch_private() -> bool {

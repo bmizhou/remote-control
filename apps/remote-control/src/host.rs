@@ -1696,6 +1696,11 @@ enum InjectCmd {
         monitors: Vec<crate::proto::MonitorDesc>,
         reply: tokio::sync::oneshot::Sender<Option<(u8, Vec<crate::proto::WindowDesc>)>>,
     },
+    FocusWindowNoMove {
+        hwnd: u64,
+        monitors: Vec<crate::proto::MonitorDesc>,
+        reply: tokio::sync::oneshot::Sender<Option<(u8, Vec<crate::proto::WindowDesc>)>>,
+    },
     ListWindows {
         monitors: Vec<crate::proto::MonitorDesc>,
         reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
@@ -2261,6 +2266,10 @@ async fn control_loop(
         let mut gamepad_host = (shared_services && !read_only).then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
+        #[cfg(windows)]
+        let mut last_screen_px: Option<(i32, i32)> = None;
+        #[cfg(windows)]
+        let mut blocked_left_down = false;
         let touch_not_ready = |display| {
             if touch_output.stop.load(Ordering::Relaxed) { Some("shutdown") }
             else if cfg!(windows) && !touch_output.output.permits(touch_output.output.generation()) { Some("display_blocked") }
@@ -2343,6 +2352,10 @@ async fn control_loop(
                 }
                 InjectCmd::Move { display, x, y } => {
                     inj.set_display(display);
+                    #[cfg(windows)]
+                    {
+                        last_screen_px = Some(crate::inject::stream_to_desktop(&display, x, y));
+                    }
                     let moved = last_move_pos.is_none_or(|(px, py)| px.abs_diff(x) > 8 || py.abs_diff(y) > 8);
                     inj.move_to(x, y);
                     last_move_pos = Some((x, y));
@@ -2355,6 +2368,30 @@ async fn control_loop(
                     inj.move_delta(dx, dy);
                 }
                 InjectCmd::Button { display, button, down, #[cfg(any(windows, target_os = "macos"))] seq, #[cfg(any(windows, target_os = "macos"))] screen } => {
+                    #[cfg(windows)]
+                    {
+                        let strict_hwnd = if touch_output.target_window_strict.load(Ordering::Acquire) {
+                            touch_output.target_window.load(Ordering::Acquire)
+                        } else {
+                            0
+                        };
+                        if strict_hwnd != 0 && button == 0 {
+                            if down {
+                                let in_client = last_screen_px.is_some_and(|(px, py)| {
+                                    crate::winlist::is_point_in_client_area(strict_hwnd, px, py)
+                                });
+                                if !in_client {
+                                    blocked_left_down = true;
+                                    continue;
+                                }
+                                blocked_left_down = false;
+                                let _ = crate::winlist::gentle_bring_to_front(strict_hwnd);
+                            } else if blocked_left_down {
+                                blocked_left_down = false;
+                                continue;
+                            }
+                        }
+                    }
                     inj.set_display(display);
                     // A tap from a touch viewer (one that watches windows) moves the
                     // pointer and clicks at once: let the app see the hover first.
@@ -2418,6 +2455,15 @@ async fn control_loop(
                         .map(|mon_idx| (mon_idx, crate::winlist::enumerate(&monitors)));
                     let _ = reply.send(res);
                 }
+                InjectCmd::FocusWindowNoMove { hwnd, monitors, reply } => {
+                    #[cfg(windows)]
+                    let res = crate::winlist::window_monitor_index(hwnd, &monitors)
+                        .map(|mon_idx| (mon_idx, crate::winlist::enumerate(&monitors)));
+                    #[cfg(not(windows))]
+                    let res = crate::winlist::focus_window_only(hwnd, &monitors)
+                        .map(|mon_idx| (mon_idx, crate::winlist::enumerate(&monitors)));
+                    let _ = reply.send(res);
+                }
                 InjectCmd::ListWindows { monitors, reply } => {
                     let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
@@ -2426,6 +2472,8 @@ async fn control_loop(
                     let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
                 InjectCmd::ReleaseAll { display, reason } => {
+                    #[cfg(windows)]
+                    { blocked_left_down = false; }
                     #[cfg(any(windows, target_os = "macos"))]
                     { left_down = None; }
                     inj.set_display(display);
@@ -2593,7 +2641,24 @@ async fn control_loop(
             Msg::MouseMove { x, y } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
-                    let _ = send_input(InjectCmd::Move { display, x, y });
+                    #[cfg(windows)]
+                    let (mx, my) = if sh.target_window_strict.load(Ordering::Acquire) {
+                        let tr = *sh.target_window_rect.lock().unwrap();
+                        if tr.valid && tr.canvas_w > 0 && tr.canvas_h > 0 && tr.dst_w > 0 && tr.dst_h > 0 {
+                            let cx = (x as f64 / 65535.0) * (tr.canvas_w.saturating_sub(1) as f64);
+                            let cy = (y as f64 / 65535.0) * (tr.canvas_h.saturating_sub(1) as f64);
+                            let wx = ((cx - tr.dst_x as f64) / (tr.dst_w.saturating_sub(1).max(1) as f64)).clamp(0.0, 1.0);
+                            let wy = ((cy - tr.dst_y as f64) / (tr.dst_h.saturating_sub(1).max(1) as f64)).clamp(0.0, 1.0);
+                            ((wx * 65535.0).round() as u16, (wy * 65535.0).round() as u16)
+                        } else {
+                            (x, y)
+                        }
+                    } else {
+                        (x, y)
+                    };
+                    #[cfg(not(windows))]
+                    let (mx, my) = (x, y);
+                    let _ = send_input(InjectCmd::Move { display, x: mx, y: my });
                 }
             }
             Msg::MouseDelta { dx, dy } => {
@@ -2704,10 +2769,23 @@ async fn control_loop(
             Msg::FocusWindow { hwnd } if shared_services => {
                 let _ = send_input(InjectCmd::CancelTouch("focus_changed"));
                 if hwnd == 0 {
+                    sh.target_window_strict.store(false, Ordering::Release);
+                    sh.target_window_active_mode.store(crate::proto::WIN_CAP_AUTO, Ordering::Release);
+                    #[cfg(windows)]
+                    {
+                        *sh.target_window_rect.lock().unwrap() = crate::winlist::CaptureTargetRect::default();
+                    }
                     if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                         log!("viewer exited single-window mode: returning to full display");
                         sh.target_window_changed.store(true, Ordering::Release);
                     }
+                    let _ = wtx.send(Msg::WindowCaptureState {
+                        hwnd: 0,
+                        active_mode: crate::proto::WIN_CAP_AUTO,
+                        requested_mode: crate::proto::WIN_CAP_AUTO,
+                        src_w: 0,
+                        src_h: 0,
+                    });
                 } else {
                     let monitors = crate::monitors::snapshot(&sh.monitors);
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -2746,6 +2824,79 @@ async fn control_loop(
                             Err(e) => {
                                 log!(
                                     "focus window 0x{hwnd:x}: failed to select display {}: {e:#}",
+                                    mon_idx as u32 + 1
+                                );
+                            }
+                        }
+                        let _ = sampled.send((generation, revision, Msg::Windows { list }));
+                    }
+                }
+            }
+            Msg::FocusWindowEx { hwnd, mode } if shared_services => {
+                let _ = send_input(InjectCmd::CancelTouch("focus_changed"));
+                let mode = if mode <= crate::proto::WIN_CAP_CROP { mode } else { crate::proto::WIN_CAP_AUTO };
+                if hwnd == 0 {
+                    sh.target_window_strict.store(false, Ordering::Release);
+                    sh.target_window_mode.store(crate::proto::WIN_CAP_AUTO, Ordering::Release);
+                    sh.target_window_active_mode.store(crate::proto::WIN_CAP_AUTO, Ordering::Release);
+                    #[cfg(windows)]
+                    {
+                        *sh.target_window_rect.lock().unwrap() = crate::winlist::CaptureTargetRect::default();
+                    }
+                    if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
+                        log!("viewer exited strict single-window mode: returning to full display");
+                        sh.target_window_changed.store(true, Ordering::Release);
+                    }
+                    let _ = wtx.send(Msg::WindowCaptureState {
+                        hwnd: 0,
+                        active_mode: crate::proto::WIN_CAP_AUTO,
+                        requested_mode: crate::proto::WIN_CAP_AUTO,
+                        src_w: 0,
+                        src_h: 0,
+                    });
+                } else {
+                    let monitors = crate::monitors::snapshot(&sh.monitors);
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if send_input(InjectCmd::FocusWindowNoMove { hwnd, monitors, reply: reply_tx })
+                        .is_ok()
+                        && let Ok(Some((mon_idx, list))) = reply_rx.await
+                    {
+                        #[cfg(target_os = "macos")]
+                        if !mac_input_ready(sh, generation, revision) { continue; }
+                        sh.target_window_mode.store(mode, Ordering::Release);
+                        let initial_active = if mode == crate::proto::WIN_CAP_CROP {
+                            crate::proto::WIN_CAP_CROP
+                        } else {
+                            crate::proto::WIN_CAP_DIRECT
+                        };
+                        sh.target_window_active_mode.store(initial_active, Ordering::Release);
+                        sh.target_window_strict.store(true, Ordering::Release);
+                        sh.target_window.store(hwnd, Ordering::Release);
+                        sh.target_window_changed.store(true, Ordering::Release);
+                        match select_monitor(sh, mon_idx) {
+                            Ok(true) => {
+                                log!(
+                                    "viewer entered single-window 0x{hwnd:x} (mode={mode}) on display {} (switching monitor)",
+                                    mon_idx as u32 + 1
+                                );
+                                sh.wake_win_watch();
+                                continue;
+                            }
+                            Ok(false) => {
+                                #[cfg(windows)]
+                                let _ = wtx.send(crate::monitors::message(&sh.monitors));
+                                #[cfg(target_os = "macos")]
+                                if let Some((rev, msg)) = crate::monitors::ready_message(&sh.monitors, generation) {
+                                    let _ = sampled.send((generation, Some(rev), msg));
+                                }
+                                log!(
+                                    "viewer entered single-window 0x{hwnd:x} (mode={mode}) on display {}",
+                                    mon_idx as u32 + 1
+                                );
+                            }
+                            Err(e) => {
+                                log!(
+                                    "focus window ex 0x{hwnd:x}: failed to select display {}: {e:#}",
                                     mon_idx as u32 + 1
                                 );
                             }

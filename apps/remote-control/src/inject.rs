@@ -1075,7 +1075,7 @@ impl Drop for Injector {
 }
 
 /// Stream position (0..=65535 over `display`) to a desktop pixel.
-fn stream_to_desktop(d: &RECT, x: u16, y: u16) -> (i32, i32) {
+pub(crate) fn stream_to_desktop(d: &RECT, x: u16, y: u16) -> (i32, i32) {
     let w = (d.right - d.left - 1).max(0) as i64;
     let h = (d.bottom - d.top - 1).max(0) as i64;
     (d.left + (x as i64 * w / 65535) as i32, d.top + (y as i64 * h / 65535) as i32)

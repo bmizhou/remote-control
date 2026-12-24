@@ -183,6 +183,24 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 return LRESULT(0);
             }
+            if super::local_ime_enabled() && !crate::toolbar::has_popup() && !crate::toolbar::has_modal_popup() {
+                let unit = (wparam.0 & 0xffff) as u16;
+                let mut pending = native_ctx.input.ime_surrogate.get();
+                let text = if (0xD800..=0xDBFF).contains(&unit) {
+                    pending = Some(unit);
+                    None
+                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                    pending.take().and_then(|hi| char::decode_utf16([hi, unit]).next().and_then(Result::ok)).map(|c| c.to_string())
+                } else {
+                    pending = None;
+                    char::from_u32(unit as u32).filter(|c| !c.is_control()).map(|c| c.to_string())
+                };
+                native_ctx.input.ime_surrogate.set(pending);
+                if let Some(text) = text {
+                    send(Msg::TextInput { text });
+                    return LRESULT(0);
+                }
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
@@ -300,7 +318,8 @@ fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         let _ = ScreenToClient(hwnd, &mut p);
         let dpi = GetDpiForWindow(hwnd);
         let border = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-        let cap_hit = (p.y < caption_px(hwnd)).then(|| crate::toolbar::caption_hit(p.x, p.y));
+        let is_sw = super::is_single_window();
+        let cap_hit = (!is_sw && p.y < caption_px(hwnd)).then(|| crate::toolbar::caption_hit(p.x, p.y));
         if p.y < border && !IsZoomed(hwnd).as_bool() {
             if let Some(ht) = cap_hit {
                 if ht == HTCLIENT {
@@ -357,7 +376,19 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
     match msg {
         WM_NCCALCSIZE if wparam.0 != 0 => return calc_size(hwnd, wparam, lparam),
         WM_NCHITTEST => return hit_test(hwnd, lparam),
-        WM_PAINT => crate::toolbar::paint_caption(hwnd),
+        WM_SIZING => {
+            if super::is_single_window() {
+                super::placement::lock_aspect_sizing(hwnd, wparam, lparam);
+                return LRESULT(1);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_PAINT => {
+            if super::is_single_window() {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            crate::toolbar::paint_caption(hwnd);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_CHAR => {
             if crate::toolbar::wants_keyboard() {
@@ -365,6 +396,24 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                     crate::toolbar::on_char(ch);
                 }
                 return LRESULT(0);
+            }
+            if super::local_ime_enabled() && !crate::toolbar::has_popup() && !crate::toolbar::has_modal_popup() {
+                let unit = (wparam.0 & 0xffff) as u16;
+                let mut pending = native_ctx.input.ime_surrogate.get();
+                let text = if (0xD800..=0xDBFF).contains(&unit) {
+                    pending = Some(unit);
+                    None
+                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                    pending.take().and_then(|hi| char::decode_utf16([hi, unit]).next().and_then(Result::ok)).map(|c| c.to_string())
+                } else {
+                    pending = None;
+                    char::from_u32(unit as u32).filter(|c| !c.is_control()).map(|c| c.to_string())
+                };
+                native_ctx.input.ime_surrogate.set(pending);
+                if let Some(text) = text {
+                    send(Msg::TextInput { text });
+                    return LRESULT(0);
+                }
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
@@ -466,6 +515,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             place_picture(hwnd);
             invalidate_caption(hwnd);
             crate::toolbar::follow();
+            crate::toolbar::winbar::follow();
             crate::quality::follow_window(hwnd);
             game_mouse::sync_lock_notice();
             let cb = win.resize_wake.lock().unwrap().clone();
@@ -477,6 +527,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         WM_MOVE => {
             game_mouse::stop("window move");
             crate::toolbar::follow();
+            crate::toolbar::winbar::follow();
             crate::quality::follow_window(hwnd);
             game_mouse::sync_lock_notice();
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -519,7 +570,15 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         super::WM_APP_REVEAL => super::reveal_on_ui(hwnd),
         super::WM_APP_UNLOCK_DIALOG => super::unlock_dialog::process_on_ui(hwnd),
+        super::WM_APP_SINGLE_WINDOW => {
+            if wparam.0 == 2 {
+                super::placement::update_single_window_icon(hwnd);
+            } else {
+                super::placement::apply_single_window_layout_on_ui(hwnd, wparam.0 == 1);
+            }
+        }
         WM_DESTROY => {
+            crate::toolbar::winbar::close();
             super::unlock_dialog::destroy_on_ui();
             if win.state.get().is_some_and(|s| s.focused.load(Ordering::Acquire)) { release_on_focus_loss(); }
             release_mouse_capture();

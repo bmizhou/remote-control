@@ -360,6 +360,7 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             last_stats_bar: None,
         }));
         win.toolbar.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
+        let _ = super::winbar::open(owner);
         if window::no_display() {
             post(WM_APP_UPDATE);
         }
@@ -665,6 +666,20 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
         MonAction::PullWindow(hwnd) => {
             let (cur, _) = window::monitors_list();
             window::move_window_to_monitor(hwnd, cur);
+            st.monitor_menu = false;
+            st.mon_view = MonView::List;
+            st.mon_field = None;
+            window::request_remote_windows(false);
+        }
+        MonAction::ControlWindow(hwnd, app_key) => {
+            window::focus_remote_window(hwnd, app_key, crate::proto::WIN_CAP_AUTO);
+            st.monitor_menu = false;
+            st.mon_view = MonView::List;
+            st.mon_field = None;
+            window::request_remote_windows(false);
+        }
+        MonAction::ExitSingleWindow => {
+            window::exit_single_window();
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
@@ -1189,6 +1204,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_APP_UPDATE => {
                 changed();
+                super::winbar::sync();
                 LRESULT(0)
             }
             WM_APP_STATS => {
@@ -1198,6 +1214,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_APP_FOLLOW => {
                 with(|s| s.collapsed_drawn = false);
                 sync_ui(hwnd, SyncDirty::MOVE_ONLY);
+                super::winbar::follow();
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -1283,6 +1300,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 LRESULT(0)
             }
             WM_DESTROY => {
+                super::winbar::close();
                 with(|s| { s.measure_dc = None; });
                 LRESULT(0)
             }

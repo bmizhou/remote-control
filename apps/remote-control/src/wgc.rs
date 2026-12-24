@@ -283,6 +283,12 @@ impl Wgc {
             Ok(())
         })
     }
+
+    /// Waits up to `timeout_ms` for a new frame and invokes `on_frame` with its
+    /// source texture (used by Plan A monitor-crop GPU copies).
+    pub fn grab_into(&self, timeout_ms: u32, on_frame: impl FnOnce(&ID3D11Texture2D) -> Result<()>) -> Result<Grab> {
+        self.grab_with(timeout_ms, on_frame)
+    }
 }
 
 impl Drop for Wgc {

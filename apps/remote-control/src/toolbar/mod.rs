@@ -23,6 +23,7 @@ mod mac_host;
 mod menu;
 mod monitor;
 mod state;
+pub mod winbar;
 #[cfg(test)]
 mod tests;
 

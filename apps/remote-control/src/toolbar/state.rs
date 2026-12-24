@@ -386,6 +386,8 @@ pub(super) enum MonAction {
     Detach(String, String, bool),
     CloseVirtual(String),
     PullWindow(u64),
+    ControlWindow(u64, String),
+    ExitSingleWindow,
     OpenCreate,
     BackToList,
     SetPreset(MonPreset),

@@ -63,13 +63,16 @@ pub use detached::{
 };
 pub(crate) use displays::{active_monitor_dpi, can_switch_private, supports_dpi};
 pub use displays::{
-    clear_privacy_error, clear_vdisplay_error, monitors, monitors_list, move_window_to_monitor, no_display,
-    on_vdisplay_memory, pending_privacy, pick_monitor, privacy_allowed, privacy_error, privacy_physical, privacy_screen,
+    SingleWindowState, app_icon, clear_privacy_error, clear_vdisplay_error, exit_single_window,
+    focus_remote_window, is_single_window, local_ime_enabled, monitors, monitors_list,
+    move_window_to_monitor, no_display, on_single_window_capture_state, on_vdisplay_memory,
+    pending_privacy, pick_monitor, privacy_allowed, privacy_error, privacy_physical, privacy_screen,
     remote_windows, request_privacy_screen, request_remote_windows, reset_session_monitor_dpi,
-    reset_vdisplay_memory, select_monitor_index, set_monitor_dpi, set_monitors, set_no_display,
-    set_privacy_screen, set_remote_windows, set_stream, set_vdisplay_error, set_vdriver_status,
-    toggle_remember_monitor_dpi, toggle_remember_vdisplays, vdisplay_error, vdisplay_memory_supported,
-    vdriver_status,
+    reset_vdisplay_memory, select_monitor_index, set_app_icon, set_local_ime, set_monitor_dpi,
+    set_monitors, set_no_display, set_privacy_screen, set_remote_windows, set_single_window_mode,
+    set_stream, set_vdisplay_error, set_vdriver_status, single_window_state,
+    toggle_remember_monitor_dpi, toggle_remember_vdisplays, vdisplay_error,
+    vdisplay_memory_supported, vdriver_status,
 };
 #[allow(unused_imports)]
 pub use input::{
@@ -211,6 +214,7 @@ const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
 const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_UNLOCK_DIALOG: u32 = WM_APP + 10;
+pub(super) const WM_APP_SINGLE_WINDOW: u32 = WM_APP + 11;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;

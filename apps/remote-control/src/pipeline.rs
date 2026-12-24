@@ -298,7 +298,12 @@ fn check_overlay_integrity(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend { Wgc, Dxgi, Gdi, Window }
+enum Backend { Wgc, Dxgi, Gdi, Window, WindowCrop }
+
+/// Low-frequency health/geometry poll interval for single-window mode (>= 300 ms, anti-detection red line).
+const WINDOW_HEALTH_INTERVAL: Duration = Duration::from_millis(350);
+/// Time to wait for the first Plan B (`CreateForWindow`) frame before auto-falling back to Plan A.
+const WINDOW_DIRECT_NO_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
 
 impl std::fmt::Display for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?} capture") }
@@ -1470,10 +1475,28 @@ fn run_once(
         if !crate::winlist::is_window_capturable(target_hwnd) {
             if recovery.restricted { return Err(CaptureFailed("Window no longer accessible").into()); }
             sh.target_window.store(0, Ordering::Release);
+            sh.target_window_strict.store(false, Ordering::Release);
+            sh.target_window_active_mode.store(crate::proto::WIN_CAP_AUTO, Ordering::Release);
+            *sh.target_window_rect.lock().unwrap() = crate::winlist::CaptureTargetRect::default();
+            let _ = info.send(Msg::WindowCaptureState {
+                hwnd: 0,
+                active_mode: crate::proto::WIN_CAP_AUTO,
+                requested_mode: crate::proto::WIN_CAP_AUTO,
+                src_w: 0,
+                src_h: 0,
+            });
             recovery.retry = None;
             return Ok(());
         }
-        Backend::Window
+        let req_mode = sh.target_window_mode.load(Ordering::Acquire);
+        let active_hint = sh.target_window_active_mode.load(Ordering::Acquire);
+        if req_mode == crate::proto::WIN_CAP_CROP
+            || (req_mode == crate::proto::WIN_CAP_AUTO && active_hint == crate::proto::WIN_CAP_CROP)
+        {
+            Backend::WindowCrop
+        } else {
+            Backend::Window
+        }
     } else {
         capture_backend(
             recovery.retry,
@@ -1523,6 +1546,24 @@ fn run_once(
                 if desktop.is_some() { Capture::agent_window(gpu, &output, target_hwnd, parked.take(), agent_deadline()) }
                 else { Capture::wgc_window(gpu, target_hwnd) }
             }
+            Backend::WindowCrop => {
+                // Plan A: strictly WGC monitor capture + GPU crop onto a fixed canvas (never DXGI/GDI).
+                let open = if !bound && desktop.is_some() {
+                    Capture::agent(gpu, &output, parked.take(), agent_deadline())
+                } else {
+                    Capture::wgc(gpu, &output)
+                };
+                open.and_then(|mut c| {
+                    let wr = crate::winlist::window_capture_rect(target_hwnd)
+                        .ok_or_else(|| anyhow::anyhow!("target window rect unavailable"))?;
+                    let win_w = (wr.right - wr.left).max(1) as u32;
+                    let win_h = (wr.bottom - wr.top).max(1) as u32;
+                    let tr = c.enable_crop(gpu, rect.left, rect.top, wr.left, wr.top, win_w, win_h)?;
+                    *sh.target_window_rect.lock().unwrap() = tr;
+                    *sh.display.lock().unwrap() = wr;
+                    Ok(c)
+                })
+            }
             // Bound siblings cannot resolve a GDI name in another process.
             Backend::Wgc => {
                 let open = if !bound && desktop.is_some() {
@@ -1543,6 +1584,15 @@ fn run_once(
         }.context(backend);
         let e = match open {
             Ok(cap) => break cap,
+            Err(e) if backend == Backend::Window
+                && sh.target_window_mode.load(Ordering::Acquire) == crate::proto::WIN_CAP_AUTO =>
+            {
+                log!("capture: Plan B window capture failed ({e:#}); falling back to Plan A (WGC monitor crop)");
+                sh.target_window_active_mode.store(crate::proto::WIN_CAP_CROP, Ordering::Release);
+                backend = Backend::WindowCrop;
+                reverify = true;
+                continue;
+            }
             Err(e) if backend == Backend::Wgc => e,
             Err(e) => return Err(e),
         };
@@ -1567,9 +1617,44 @@ fn run_once(
         startup.backend = cap.kind();
         if let Some(cost) = crate::wgc::take_start_cost() { startup.agent = Some(cost); }
     }
-    if backend == Backend::Window
-        && let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height) {
-        *sh.display.lock().unwrap() = wr;
+    if matches!(backend, Backend::Window | Backend::WindowCrop) {
+        let active_mode = if backend == Backend::WindowCrop {
+            crate::proto::WIN_CAP_CROP
+        } else {
+            crate::proto::WIN_CAP_DIRECT
+        };
+        let req_mode = sh.target_window_mode.load(Ordering::Acquire);
+        sh.target_window_active_mode.store(active_mode, Ordering::Release);
+        let (src_w, src_h) = if backend == Backend::Window {
+            let wr = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height)
+                .unwrap_or(RECT { left: 0, top: 0, right: cap.width as i32, bottom: cap.height as i32 });
+            let tr = crate::winlist::CaptureTargetRect {
+                left: wr.left,
+                top: wr.top,
+                width: (wr.right - wr.left).max(1) as u32,
+                height: (wr.bottom - wr.top).max(1) as u32,
+                canvas_w: cap.width,
+                canvas_h: cap.height,
+                dst_x: 0,
+                dst_y: 0,
+                dst_w: cap.width,
+                dst_h: cap.height,
+                valid: true,
+            };
+            *sh.target_window_rect.lock().unwrap() = tr;
+            *sh.display.lock().unwrap() = wr;
+            (cap.width, cap.height)
+        } else {
+            let tr = *sh.target_window_rect.lock().unwrap();
+            (tr.width.max(1), tr.height.max(1))
+        };
+        let _ = info.send(Msg::WindowCaptureState {
+            hwnd: target_hwnd,
+            active_mode,
+            requested_mode: req_mode,
+            src_w,
+            src_h,
+        });
     }
     // GDI captures a rectangle on the combined desktop, not a display-bound
     // surface. A layout change could put another monitor in that rectangle.
@@ -1829,6 +1914,7 @@ fn stream(
     let mut frames = 0u64;
     let mut frames_since_rebuild = 0u64;
     let mut desktop_checked = Instant::now();
+    let mut window_checked = Instant::now();
     let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
         if !sh.output.permits(generation) { return Ok(Next::Capture); }
@@ -1922,15 +2008,74 @@ fn stream(
                         .context("should_reopen"));
                 }
             }
+        }
+        // Low-frequency single-window health/geometry refresh (>= 350 ms; never in 60 Hz grab callback).
+        if window_checked.elapsed() >= WINDOW_HEALTH_INTERVAL {
+            window_checked = Instant::now();
             let target_hwnd = sh.target_window.load(Ordering::Acquire);
             if target_hwnd != 0 {
                 if !crate::winlist::is_window_capturable(target_hwnd) {
                     log!("single-window 0x{target_hwnd:x} closed or minimized; returning to full display");
                     sh.target_window.store(0, Ordering::Release);
+                    sh.target_window_strict.store(false, Ordering::Release);
+                    sh.target_window_active_mode.store(crate::proto::WIN_CAP_AUTO, Ordering::Release);
+                    *sh.target_window_rect.lock().unwrap() = crate::winlist::CaptureTargetRect::default();
+                    let _ = info.send(Msg::WindowCaptureState {
+                        hwnd: 0,
+                        active_mode: crate::proto::WIN_CAP_AUTO,
+                        requested_mode: crate::proto::WIN_CAP_AUTO,
+                        src_w: 0,
+                        src_h: 0,
+                    });
                     return Ok(Next::Capture);
                 }
-                if let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height) {
+                if cap.is_cropping() {
+                    if let Some(wr) = crate::winlist::window_capture_rect(target_hwnd) {
+                        let win_w = (wr.right - wr.left).max(1) as u32;
+                        let win_h = (wr.bottom - wr.top).max(1) as u32;
+                        let prev = *sh.target_window_rect.lock().unwrap();
+                        let Some(next) = cap.update_crop_rect(wr.left, wr.top, win_w, win_h) else {
+                            log!("single-window 0x{target_hwnd:x} grew beyond crop canvas; rebuilding");
+                            return Ok(Next::Capture);
+                        };
+                        *sh.target_window_rect.lock().unwrap() = next;
+                        *sh.display.lock().unwrap() = wr;
+                        if next.width != prev.width || next.height != prev.height {
+                            let _ = info.send(Msg::WindowCaptureState {
+                                hwnd: target_hwnd,
+                                active_mode: crate::proto::WIN_CAP_CROP,
+                                requested_mode: sh.target_window_mode.load(Ordering::Acquire),
+                                src_w: next.width,
+                                src_h: next.height,
+                            });
+                        }
+                    }
+                } else if let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height) {
+                    let prev = *sh.target_window_rect.lock().unwrap();
+                    let tr = crate::winlist::CaptureTargetRect {
+                        left: wr.left,
+                        top: wr.top,
+                        width: (wr.right - wr.left).max(1) as u32,
+                        height: (wr.bottom - wr.top).max(1) as u32,
+                        canvas_w: cap.width,
+                        canvas_h: cap.height,
+                        dst_x: 0,
+                        dst_y: 0,
+                        dst_w: cap.width,
+                        dst_h: cap.height,
+                        valid: true,
+                    };
+                    *sh.target_window_rect.lock().unwrap() = tr;
                     *sh.display.lock().unwrap() = wr;
+                    if tr.width != prev.width || tr.height != prev.height {
+                        let _ = info.send(Msg::WindowCaptureState {
+                            hwnd: target_hwnd,
+                            active_mode: crate::proto::WIN_CAP_DIRECT,
+                            requested_mode: sh.target_window_mode.load(Ordering::Acquire),
+                            src_w: tr.width,
+                            src_h: tr.height,
+                        });
+                    }
                 }
             }
         }
@@ -2022,6 +2167,14 @@ fn stream(
                 refining = false;
             }
             Grab::Timeout => {
+                if frames == 0 && !have_image && backend == Backend::Window
+                    && sh.target_window_mode.load(Ordering::Acquire) == crate::proto::WIN_CAP_AUTO
+                    && opened.elapsed() >= WINDOW_DIRECT_NO_FRAME_TIMEOUT
+                {
+                    log!("single-window Plan B had no frame for 1.5s; falling back to Plan A (WGC monitor crop)");
+                    sh.target_window_active_mode.store(crate::proto::WIN_CAP_CROP, Ordering::Release);
+                    return Ok(Next::Capture);
+                }
                 if frames == 0 && !have_image && opened.elapsed() >= Duration::from_millis(2300) {
                     return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no initial frame")).context(backend);
                 }

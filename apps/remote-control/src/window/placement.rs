@@ -34,11 +34,20 @@ pub(super) struct PlacementState {
     pref_device: Mutex<Option<String>>,
     /// Where the window was before it filled its display.
     full_wp: Mutex<Option<WINDOWPLACEMENT>>,
+    /// Tracks whether the window is currently laid out in single-window frameless mode.
+    in_single_window: std::sync::atomic::AtomicBool,
+    /// Cached base/overlay HICON handles for cleanup on mode switch or close.
+    overlay_icons: Mutex<(isize, isize)>,
 }
 
 impl PlacementState {
     pub(super) const fn new() -> Self {
-        Self { pref_device: Mutex::new(None), full_wp: Mutex::new(None) }
+        Self {
+            pref_device: Mutex::new(None),
+            full_wp: Mutex::new(None),
+            in_single_window: std::sync::atomic::AtomicBool::new(false),
+            overlay_icons: Mutex::new((0, 0)),
+        }
     }
 }
 
@@ -180,13 +189,10 @@ pub(super) fn resolve_initial_placement(default_w: i32, default_h: i32) -> (i32,
     }
 }
 
-pub(super) fn save_current_window_pref(hwnd: HWND) {
+fn save_current_window_pref_key(hwnd: HWND, device: &str) {
     let win = crate::window::current_instance();
-    let full_wp = win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let full_wp = win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let is_fullscreen = full_wp.is_some();
-    let Some(device) = win.placement.pref_device.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return;
-    };
     let wp = if let Some(saved_wp) = full_wp {
         saved_wp
     } else {
@@ -221,7 +227,305 @@ pub(super) fn save_current_window_pref(hwnd: HWND) {
         maximized,
         fullscreen: is_fullscreen,
     };
-    save_window_pref_to(&window_pref_path(), &device, pref);
+    save_window_pref_to(&window_pref_path(), device, pref);
+}
+
+pub(super) fn save_current_window_pref(hwnd: HWND) {
+    let win = crate::window::current_instance();
+    let in_sw = win.placement.in_single_window.load(std::sync::atomic::Ordering::Acquire);
+    let _full = win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(device) = win.placement.pref_device.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let key = if in_sw { format!("{device}#win") } else { device };
+    save_current_window_pref_key(hwnd, &key);
+}
+
+/// Switches window chrome, dimensions (separated between desktop and single-window
+/// modes), Win11 corners, and picture placement on the UI thread.
+pub(super) fn apply_single_window_layout_on_ui(hwnd: HWND, mode_changed: bool) {
+    let win = crate::window::current_instance();
+    let sw = super::single_window_state();
+    let now_sw = sw.hwnd != 0;
+    let prev_sw = win.placement.in_single_window.swap(now_sw, std::sync::atomic::Ordering::AcqRel);
+    if mode_changed && prev_sw != now_sw {
+        let base_key = win.placement.pref_device.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(ref base) = base_key {
+            let save_key = if prev_sw { format!("{base}#win") } else { base.clone() };
+            save_current_window_pref_key(hwnd, &save_key);
+        }
+        if !fullscreen() {
+            if now_sw {
+                // Enter frameless single-window mode: prefer remote window initial size scaled
+                // to local work area, falling back to last saved single-window size.
+                unsafe {
+                    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let work = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        mi.rcWork
+                    } else {
+                        RECT { left: 0, top: 0, right: 1280, bottom: 720 }
+                    };
+                    let target = if sw.src_w >= 64 && sw.src_h >= 64 {
+                        let max_w = ((work.right - work.left) as f64 * 0.92) as u32;
+                        let max_h = ((work.bottom - work.top) as f64 * 0.92) as u32;
+                        let fitted = letterbox((sw.src_w, sw.src_h), (max_w.max(320), max_h.max(240)));
+                        let w = (fitted.right - fitted.left).max(MIN_SAVED_WIN_W);
+                        let h = (fitted.bottom - fitted.top).max(MIN_SAVED_WIN_H);
+                        let x = work.left + ((work.right - work.left) - w) / 2;
+                        let y = work.top + ((work.bottom - work.top) - h) / 2;
+                        Some((x, y, w, h, false))
+                    } else if let Some(ref base) = base_key {
+                        load_window_pref(&format!("{base}#win")).map(|pref| {
+                            let c = clamp_pref_to_nearest_monitor(pref);
+                            (c.left, c.top, c.right - c.left, c.bottom - c.top, pref.maximized)
+                        })
+                    } else {
+                        None
+                    };
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    if let Some((x, y, w, h, max)) = target {
+                        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                        if max {
+                            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                        }
+                    } else {
+                        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                    }
+                }
+                crate::theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
+            } else {
+                // Exit single-window mode: restore full desktop size & caption bar without disconnecting.
+                let base_pref = base_key.as_deref().and_then(load_window_pref);
+                unsafe {
+                    if let Some(pref) = base_pref {
+                        let c = clamp_pref_to_nearest_monitor(pref);
+                        if IsZoomed(hwnd).as_bool() && !pref.maximized {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            c.left,
+                            c.top,
+                            c.right - c.left,
+                            c.bottom - c.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                        if pref.maximized {
+                            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                        }
+                    } else {
+                        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                    }
+                }
+                crate::theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
+            }
+        }
+    }
+    update_single_window_icon(hwnd);
+    place_picture(hwnd);
+    super::invalidate_caption(hwnd);
+    crate::toolbar::winbar::sync();
+}
+
+/// Locks local window aspect ratio (`src_w:src_h`) during `WM_SIZING` in
+/// single-window mode without ever touching the remote window's size.
+pub(super) fn lock_aspect_sizing(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    if fullscreen() || unsafe { IsZoomed(hwnd) }.as_bool() {
+        return;
+    }
+    let sw = super::single_window_state();
+    if sw.hwnd == 0 || sw.src_w < 16 || sw.src_h < 16 {
+        return;
+    }
+    let ratio = sw.src_w as f64 / sw.src_h as f64;
+    let r = unsafe { &mut *(lparam.0 as *mut RECT) };
+    let w = (r.right - r.left).max(MIN_SAVED_WIN_W);
+    let h = (r.bottom - r.top).max(MIN_SAVED_WIN_H);
+    let edge = wparam.0 as u32;
+    let (new_w, new_h) = match edge {
+        WMSZ_LEFT | WMSZ_RIGHT => (w, ((w as f64 / ratio).round() as i32).max(MIN_SAVED_WIN_H)),
+        WMSZ_TOP | WMSZ_BOTTOM => (((h as f64 * ratio).round() as i32).max(MIN_SAVED_WIN_W), h),
+        _ => {
+            let h_from_w = ((w as f64 / ratio).round() as i32).max(MIN_SAVED_WIN_H);
+            let w_from_h = ((h as f64 * ratio).round() as i32).max(MIN_SAVED_WIN_W);
+            if (h_from_w - h).abs() <= (w_from_h - w).abs() {
+                (w, h_from_w)
+            } else {
+                (w_from_h, h)
+            }
+        }
+    };
+    match edge {
+        WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT => r.left = r.right - new_w,
+        _ => r.right = r.left + new_w,
+    }
+    match edge {
+        WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => r.top = r.bottom - new_h,
+        _ => r.bottom = r.top + new_h,
+    }
+}
+
+/// Overlays the remote app icon PNG onto the bottom-right corner of the base
+/// app taskbar icon while in single-window mode; restores the base icon on exit.
+pub(super) fn update_single_window_icon(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ, SelectObject,
+    };
+    let win = crate::window::current_instance();
+    let sw = super::single_window_state();
+    let mut prev = win.placement.overlay_icons.lock().unwrap_or_else(|e| e.into_inner());
+    if prev.0 != 0 {
+        unsafe { let _ = DestroyIcon(HICON(prev.0 as *mut _)); }
+        prev.0 = 0;
+    }
+    if prev.1 != 0 {
+        unsafe { let _ = DestroyIcon(HICON(prev.1 as *mut _)); }
+        prev.1 = 0;
+    }
+    if sw.hwnd == 0 || sw.app_key.is_empty() {
+        crate::theme::set_icon(hwnd);
+        return;
+    }
+    let Some(png_bytes) = super::app_icon(&sw.app_key) else {
+        crate::theme::set_icon(hwnd);
+        return;
+    };
+    let Some((badge_rgba, bw, bh)) = decode_png_rgba(&png_bytes) else {
+        crate::theme::set_icon(hwnd);
+        return;
+    };
+    let make_badged = |size: i32| -> HICON {
+        unsafe {
+            let base = crate::theme::icon();
+            let dc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size,
+                    biHeight: -size,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(color_bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return HICON::default();
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+                let _ = DeleteDC(dc);
+                return HICON::default();
+            }
+            let old = SelectObject(dc, HGDIOBJ(color_bmp.0));
+            let _ = DrawIconEx(dc, 0, 0, base, size, size, 0, None, DI_NORMAL);
+            // Alpha-blend remote app icon at 62% size anchored to bottom-right corner.
+            let bsz = ((size as f32 * 0.62).round() as i32).clamp(8, size);
+            let ox = size - bsz;
+            let oy = size - bsz;
+            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
+            for dy in 0..bsz {
+                for dx in 0..bsz {
+                    let sx = (dx as u32 * bw / bsz as u32).min(bw - 1);
+                    let sy = (dy as u32 * bh / bsz as u32).min(bh - 1);
+                    let si = ((sy * bw + sx) * 4) as usize;
+                    let sa = badge_rgba[si + 3] as f32 / 255.0;
+                    if sa <= 0.01 {
+                        continue;
+                    }
+                    let di = (((oy + dy) * size + (ox + dx)) * 4) as usize;
+                    let da = dst[di + 3] as f32 / 255.0;
+                    let out_a = sa + da * (1.0 - sa);
+                    if out_a > 0.001 {
+                        // BGRA destination from RGBA source.
+                        let blend = |sc: u8, dc_v: u8| -> u8 {
+                            ((sc as f32 * sa + dc_v as f32 * da * (1.0 - sa)) / out_a)
+                                .round()
+                                .clamp(0.0, 255.0) as u8
+                        };
+                        dst[di] = blend(badge_rgba[si + 2], dst[di]);
+                        dst[di + 1] = blend(badge_rgba[si + 1], dst[di + 1]);
+                        dst[di + 2] = blend(badge_rgba[si], dst[di + 2]);
+                        dst[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            SelectObject(dc, old);
+            let mask_bmp = windows::Win32::Graphics::Gdi::CreateBitmap(size, size, 1, 1, None);
+            let ii = ICONINFO {
+                fIcon: true.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask_bmp,
+                hbmColor: color_bmp,
+            };
+            let icon = CreateIconIndirect(&ii).unwrap_or_default();
+            let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+            let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+            let _ = DeleteDC(dc);
+            icon
+        }
+    };
+    let big = make_badged(48);
+    let small = make_badged(16);
+    if !big.is_invalid() {
+        prev.0 = big.0 as isize;
+        unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize))); }
+    }
+    if !small.is_invalid() {
+        prev.1 = small.0 as isize;
+        unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize))); }
+    }
+}
+
+fn decode_png_rgba(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut dec = png::Decoder::new_with_limits(
+        std::io::Cursor::new(data),
+        png::Limits { bytes: 2 * 1024 * 1024 },
+    );
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = dec.read_info().ok()?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return None;
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for p in raw.chunks_exact(3) {
+                out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for p in raw.chunks_exact(2) {
+                out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((rgba, w, h))
 }
 
 /// Shows the newly created session window in front: passes through `STARTUPINFO`,
@@ -313,6 +617,9 @@ pub(super) fn place_picture(hwnd: HWND) {
 }
 
 pub(super) fn caption_px(hwnd: HWND) -> i32 {
+    if super::is_single_window() {
+        return 0;
+    }
     crate::toolbar::CAPTION * unsafe { GetDpiForWindow(hwnd) }.max(96) as i32 / 96
 }
 

@@ -689,7 +689,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
                 log!("no HEVC decoding here ({e:#}); asking for H.264");
                 0
             }
-        } | crate::proto::CAN_NO_WINDOWS
+        } | if a.view_only { crate::proto::CAN_NO_WINDOWS } else { 0 }
             | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS }
             | if a.display.is_some() {
                 crate::proto::CAN_DETACHED_DISPLAY

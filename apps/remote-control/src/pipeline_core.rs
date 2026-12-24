@@ -62,6 +62,15 @@ pub struct PipeShared {
     /// Optional single-window exclusive capture HWND (`0` = stream full monitor).
     pub target_window: AtomicU64,
     pub target_window_changed: AtomicBool,
+    /// Requested single-window capture strategy (`proto::WIN_CAP_*`).
+    pub target_window_mode: AtomicU8,
+    /// Actually active single-window capture strategy (`proto::WIN_CAP_DIRECT` or `WIN_CAP_CROP`).
+    pub target_window_active_mode: AtomicU8,
+    /// True when entered via `Msg::FocusWindowEx` (strict dual-WGC, no DXGI, input isolation).
+    pub target_window_strict: AtomicBool,
+    /// Cached geometry of the captured single window and its placement in the encoder canvas.
+    #[cfg(windows)]
+    pub target_window_rect: Mutex<crate::winlist::CaptureTargetRect>,
     /// Session start timestamp + last controller pointer-injection timestamp (ms since epoch),
     /// so `cursor::watch` can distinguish host-local mouse motion from controller-driven moves.
     pub session_epoch: Instant,
@@ -99,6 +108,11 @@ impl Default for PipeShared {
             viewer_away: AtomicBool::new(false),
             target_window: AtomicU64::new(0),
             target_window_changed: AtomicBool::new(false),
+            target_window_mode: AtomicU8::new(crate::proto::WIN_CAP_AUTO),
+            target_window_active_mode: AtomicU8::new(crate::proto::WIN_CAP_AUTO),
+            target_window_strict: AtomicBool::new(false),
+            #[cfg(windows)]
+            target_window_rect: Mutex::new(crate::winlist::CaptureTargetRect::default()),
             session_epoch: Instant::now(),
             last_inject_ms: AtomicU64::new(0),
             win_watch_mode: AtomicU8::new(crate::proto::WIN_WATCH_FULL),

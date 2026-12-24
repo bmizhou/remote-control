@@ -138,6 +138,15 @@ pub const WIN_WATCH_OFF: u8 = 0;
 pub const WIN_WATCH_LIST: u8 = 1;
 pub const WIN_WATCH_FULL: u8 = 2;
 
+/// Cross-platform single-window capture strategy carried by `Msg::FocusWindowEx`
+/// and `Msg::WindowCaptureState`:
+/// - `WIN_CAP_AUTO`: try direct window capture (Plan B), fall back to monitor crop (Plan A) on error/no-frame timeout.
+/// - `WIN_CAP_DIRECT`: Plan B only (`CreateForWindow` on Windows, `SCContentFilter` window on macOS).
+/// - `WIN_CAP_CROP`: Plan A only (`CreateForMonitor` + GPU crop on Windows, display crop on macOS).
+pub const WIN_CAP_AUTO: u8 = 0;
+pub const WIN_CAP_DIRECT: u8 = 1;
+pub const WIN_CAP_CROP: u8 = 2;
+
 /// Largest cursor side sent (256 × 256 × 4 bytes is 256 KB on the control stream).
 pub const MAX_CURSOR_SIDE: u16 = 256;
 
@@ -827,6 +836,12 @@ pub enum Msg {
     Windows { list: Vec<WindowDesc> },
     /// Viewer -> host: stream only window `hwnd`, restored and focused (0 = the whole display again).
     FocusWindow { hwnd: u64 },
+    /// Viewer -> host: stream only window `hwnd` using capture strategy `mode` (`WIN_CAP_*`),
+    /// without resizing or moving the remote window. `hwnd == 0` returns to full desktop.
+    FocusWindowEx { hwnd: u64, mode: u8 },
+    /// Host -> viewer: actual single-window capture state and source pixel size.
+    /// `hwnd == 0` means full desktop mode is active.
+    WindowCaptureState { hwnd: u64, active_mode: u8, requested_mode: u8, src_w: u32, src_h: u32 },
     /// Host -> viewer: real Windows process/window icon as PNG bytes, keyed by `app_key`.
     AppIcon { app_key: String, png: Vec<u8> },
     /// Host -> viewer: real live thumbnail screenshot of `hwnd` as PNG bytes.
@@ -1258,6 +1273,8 @@ impl Msg {
             Msg::ImeTapUp { .. } => 100,
             Msg::ImeTarget { .. } => 101,
             Msg::ImeProbe { .. } => 102,
+            Msg::FocusWindowEx { .. } => 103,
+            Msg::WindowCaptureState { .. } => 104,
         }
     }
 
@@ -1468,6 +1485,12 @@ impl Msg {
             }
             Msg::FocusWindow { hwnd } => {
                 w.u64(*hwnd);
+            }
+            Msg::FocusWindowEx { hwnd, mode } => {
+                w.u64(*hwnd).u8(*mode);
+            }
+            Msg::WindowCaptureState { hwnd, active_mode, requested_mode, src_w, src_h } => {
+                w.u64(*hwnd).u8(*active_mode).u8(*requested_mode).u32(*src_w).u32(*src_h);
             }
             Msg::AppIcon { app_key, png } => {
                 w.str(app_key).u32(png.len() as u32).0.extend_from_slice(png);
@@ -1757,6 +1780,25 @@ impl Msg {
                 Msg::Windows { list }
             }
             73 => Msg::FocusWindow { hwnd: r.u64()? },
+            103 => {
+                let hwnd = r.u64()?;
+                let mode = r.u8()?;
+                Msg::FocusWindowEx { hwnd, mode: if mode <= WIN_CAP_CROP { mode } else { WIN_CAP_AUTO } }
+            }
+            104 => {
+                let hwnd = r.u64()?;
+                let active_mode = r.u8()?;
+                let requested_mode = r.u8()?;
+                let src_w = r.u32()?;
+                let src_h = r.u32()?;
+                Msg::WindowCaptureState {
+                    hwnd,
+                    active_mode: if active_mode <= WIN_CAP_CROP { active_mode } else { WIN_CAP_AUTO },
+                    requested_mode: if requested_mode <= WIN_CAP_CROP { requested_mode } else { WIN_CAP_AUTO },
+                    src_w,
+                    src_h,
+                }
+            }
             74 => Msg::AppIcon { app_key: r.str()?, png: r.bytes()? },
             75 => Msg::WindowThumb { hwnd: r.u64()?, png: r.bytes()? },
             76 => Msg::VirtualDisplayCreate {
@@ -2138,6 +2180,16 @@ mod tests {
                 }],
             },
             Msg::FocusWindow { hwnd: 0x0012_3456 },
+            Msg::FocusWindowEx { hwnd: 0x0012_3456, mode: WIN_CAP_AUTO },
+            Msg::FocusWindowEx { hwnd: 0x0012_3456, mode: WIN_CAP_DIRECT },
+            Msg::FocusWindowEx { hwnd: 0x0012_3456, mode: WIN_CAP_CROP },
+            Msg::WindowCaptureState {
+                hwnd: 0x0012_3456,
+                active_mode: WIN_CAP_CROP,
+                requested_mode: WIN_CAP_AUTO,
+                src_w: 1280,
+                src_h: 720,
+            },
             Msg::AppIcon { app_key: "code".into(), png: vec![0x89, b'P', b'N', b'G', 1, 2, 3] },
             Msg::WindowThumb { hwnd: 0x0012_3456, png: vec![0x89, b'P', b'N', b'G', 4, 5, 6] },
             Msg::Audio(AudioCfg::default()),

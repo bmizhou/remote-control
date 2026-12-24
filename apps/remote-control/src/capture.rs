@@ -16,8 +16,8 @@ use windows::{
         Foundation::S_OK,
         Graphics::{
             Direct3D11::{
-                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-                ID3D11Texture2D,
+                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, ID3D11RenderTargetView, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{
@@ -121,6 +121,98 @@ enum Source {
     Gdi(GdiCapture),
 }
 
+struct CropState {
+    src_w: u32,
+    src_h: u32,
+    mon_left: i32,
+    mon_top: i32,
+    canvas_w: u32,
+    canvas_h: u32,
+    rect: crate::winlist::CaptureTargetRect,
+    last_dst: (u32, u32, u32, u32),
+    rtv: Option<ID3D11RenderTargetView>,
+    agent_ring: Option<Vec<ID3D11Texture2D>>,
+}
+
+fn round_even_min(v: u32, min: u32) -> u32 {
+    let v = v.max(min);
+    (v + 1) & !1
+}
+
+/// Computes a fixed even canvas size with modest headroom so small window
+/// resizes never trigger hardware encoder rebuilds or introduce black-border spam.
+pub fn compute_crop_canvas(win_w: u32, win_h: u32, mon_w: u32, mon_h: u32) -> (u32, u32) {
+    let cw = round_even_min(win_w, 64).min(round_even_min(mon_w, 64));
+    let ch = round_even_min(win_h, 64).min(round_even_min(mon_h, 64));
+    (cw, ch)
+}
+
+/// Places a target window rectangle `(win_left, win_top, win_w, win_h)` inside
+/// a `(canvas_w, canvas_h)` encoder canvas (centered when smaller than the canvas).
+pub fn make_crop_target_rect(
+    win_left: i32,
+    win_top: i32,
+    win_w: u32,
+    win_h: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> crate::winlist::CaptureTargetRect {
+    let dst_w = win_w.min(canvas_w).max(1);
+    let dst_h = win_h.min(canvas_h).max(1);
+    let dst_x = (canvas_w.saturating_sub(dst_w)) / 2;
+    let dst_y = (canvas_h.saturating_sub(dst_h)) / 2;
+    crate::winlist::CaptureTargetRect {
+        left: win_left,
+        top: win_top,
+        width: win_w,
+        height: win_h,
+        canvas_w,
+        canvas_h,
+        dst_x,
+        dst_y,
+        dst_w,
+        dst_h,
+        valid: win_w > 0 && win_h > 0,
+    }
+}
+
+fn copy_crop_region(gpu: &Gpu, src: &ID3D11Texture2D, dst: &ID3D11Texture2D, crop: &mut CropState) {
+    let rel_l = crop.rect.left - crop.mon_left;
+    let rel_t = crop.rect.top - crop.mon_top;
+    let rel_r = rel_l + crop.rect.width as i32;
+    let rel_b = rel_t + crop.rect.height as i32;
+    let sl = rel_l.clamp(0, crop.src_w as i32) as u32;
+    let st = rel_t.clamp(0, crop.src_h as i32) as u32;
+    let sr = rel_r.clamp(0, crop.src_w as i32) as u32;
+    let sb = rel_b.clamp(0, crop.src_h as i32) as u32;
+    if sr <= sl || sb <= st {
+        return;
+    }
+    let copy_w = (sr - sl).min(crop.canvas_w.saturating_sub(crop.rect.dst_x));
+    let copy_h = (sb - st).min(crop.canvas_h.saturating_sub(crop.rect.dst_y));
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let dst_tuple = (crop.rect.dst_x, crop.rect.dst_y, copy_w, copy_h);
+    if dst_tuple != crop.last_dst {
+        if let Some(rtv) = &crop.rtv {
+            unsafe { gpu.ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]) };
+        }
+        crop.last_dst = dst_tuple;
+    }
+    let bx = D3D11_BOX {
+        left: sl,
+        top: st,
+        front: 0,
+        right: sl + copy_w,
+        bottom: st + copy_h,
+        back: 1,
+    };
+    unsafe {
+        gpu.ctx.CopySubresourceRegion(dst, 0, crop.rect.dst_x, crop.rect.dst_y, 0, src, 0, Some(&bx));
+    }
+}
+
 pub struct Capture {
     src: Source,
     image: Option<ID3D11Texture2D>,
@@ -137,6 +229,8 @@ pub struct Capture {
     /// Whether captured textures are `DXGI_FORMAT_R16G16B16A16_FLOAT` scRGB
     /// (HDR) instead of `DXGI_FORMAT_B8G8R8A8_UNORM` (SDR).
     pub fp16: bool,
+    /// Active GPU monitor-crop state (Plan A single-window capture).
+    crop: Option<CropState>,
 }
 
 /// A texture with the requested format that GPU shaders and video processors can read.
@@ -217,6 +311,7 @@ impl Capture {
                 rotation: crate::monitors::rotation_degrees(dd.Rotation),
                 hdr_info,
                 fp16,
+                crop: None,
             })
         }
     }
@@ -287,6 +382,7 @@ impl Capture {
                 rotation: 0,
                 hdr_info: crate::hdr::DisplayHdrInfo::sdr(),
                 fp16: false,
+                crop: None,
             })
         }
     }
@@ -308,6 +404,7 @@ impl Capture {
             rotation: 0,
             hdr_info,
             fp16,
+            crop: None,
         })
     }
 
@@ -327,6 +424,7 @@ impl Capture {
             rotation: 0,
             hdr_info,
             fp16,
+            crop: None,
         })
     }
 
@@ -344,6 +442,7 @@ impl Capture {
             rotation: 0,
             hdr_info: crate::hdr::DisplayHdrInfo::sdr(),
             fp16,
+            crop: None,
         })
     }
 
@@ -362,7 +461,83 @@ impl Capture {
             rotation: 0,
             hdr_info: crate::hdr::DisplayHdrInfo::sdr(),
             fp16,
+            crop: None,
         })
+    }
+
+    /// Enables Plan A GPU monitor-cropping onto a fixed encoder canvas texture.
+    /// Zero CPU readback and zero HWND polling in the frame grab path.
+    pub fn enable_crop(
+        &mut self,
+        gpu: &Gpu,
+        mon_left: i32,
+        mon_top: i32,
+        win_left: i32,
+        win_top: i32,
+        win_w: u32,
+        win_h: u32,
+    ) -> Result<crate::winlist::CaptureTargetRect> {
+        let (src_w, src_h) = (self.width, self.height);
+        let (canvas_w, canvas_h) = compute_crop_canvas(win_w, win_h, src_w, src_h);
+        let rect = make_crop_target_rect(win_left, win_top, win_w, win_h, canvas_w, canvas_h);
+        let canvas = if self.fp16 {
+            fp16_texture(gpu, canvas_w, canvas_h, 0)?
+        } else {
+            bgra_texture(gpu, canvas_w, canvas_h, 0)?
+        };
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe {
+            gpu.device.CreateRenderTargetView(&canvas, None, Some(&mut rtv)).context("crop canvas RTV")?;
+            if let Some(ref v) = rtv {
+                gpu.ctx.ClearRenderTargetView(v, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        let agent_ring = match &self.src {
+            Source::Agent(a) => Some(a.ring_textures()),
+            _ => None,
+        };
+        self.width = canvas_w;
+        self.height = canvas_h;
+        self.image = Some(canvas);
+        self.grabbed = false;
+        self.crop = Some(CropState {
+            src_w,
+            src_h,
+            mon_left,
+            mon_top,
+            canvas_w,
+            canvas_h,
+            rect,
+            last_dst: (0, 0, 0, 0),
+            rtv,
+            agent_ring,
+        });
+        Ok(rect)
+    }
+
+    /// Updates the cached target window rectangle for Plan A cropping (called
+    /// only on low-frequency health checks >= 300 ms). Returns `Some(rect)` on
+    /// in-place update, or `None` if the canvas must be rebuilt because the
+    /// window grew beyond the canvas bounds.
+    pub fn update_crop_rect(
+        &mut self,
+        win_left: i32,
+        win_top: i32,
+        win_w: u32,
+        win_h: u32,
+    ) -> Option<crate::winlist::CaptureTargetRect> {
+        let crop = self.crop.as_mut()?;
+        if win_w > crop.canvas_w || win_h > crop.canvas_h {
+            return None;
+        }
+        let next = make_crop_target_rect(win_left, win_top, win_w, win_h, crop.canvas_w, crop.canvas_h);
+        crop.rect = next;
+        Some(next)
+    }
+
+    /// Whether this capture is running Plan A monitor-crop mode.
+    pub fn is_cropping(&self) -> bool {
+        self.crop.is_some()
     }
 
     /// Staging texture holding the last grabbed frame, allocated on first use
@@ -427,6 +602,9 @@ impl Capture {
 
     /// What the image comes from, for the log.
     pub fn kind(&self) -> &'static str {
+        if self.crop.is_some() {
+            return "WGC monitor crop (Plan A)";
+        }
         match self.src {
             Source::Dxgi { .. } => "DXGI duplication",
             Source::Wgc(_) => "WGC",
@@ -443,6 +621,9 @@ impl Capture {
     /// Shared ring textures when capturing via `wgc::Agent`, so shaders can
     /// read directly from the acquired slot without copying into `self.image`.
     pub fn agent_ring(&self) -> Option<Vec<ID3D11Texture2D>> {
+        if self.crop.is_some() {
+            return None;
+        }
         match &self.src {
             Source::Agent(a) => Some(a.ring_textures()),
             _ => None,
@@ -484,11 +665,29 @@ impl Capture {
         }
         let image = self.image.as_ref().expect("created above");
         let expected_fp16 = self.fp16;
-        let g = match &mut self.src {
-            Source::Dxgi { dupl, diag } => grab_dxgi(dupl, diag, image, expected_fp16, gpu, timeout_ms),
-            Source::Wgc(w) => w.grab(gpu, image, timeout_ms),
-            Source::Agent(a) => a.grab(gpu, image, timeout_ms),
-            Source::Gdi(gdi) => grab_gdi(gdi, image, gpu, timeout_ms),
+        let g = if let Some(crop) = self.crop.as_mut() {
+            match &mut self.src {
+                Source::Wgc(w) => w.grab_into(timeout_ms, |tex| {
+                    copy_crop_region(gpu, tex, image, crop);
+                    Ok(())
+                }),
+                Source::Agent(a) => {
+                    let ring = crop.agent_ring.as_ref().expect("agent ring cached for crop");
+                    a.grab_with(timeout_ms, |slot| {
+                        copy_crop_region(gpu, &ring[slot], image, crop);
+                    })
+                }
+                Source::Dxgi { .. } | Source::Gdi(_) => {
+                    anyhow::bail!("crop capture requires WGC backend")
+                }
+            }
+        } else {
+            match &mut self.src {
+                Source::Dxgi { dupl, diag } => grab_dxgi(dupl, diag, image, expected_fp16, gpu, timeout_ms),
+                Source::Wgc(w) => w.grab(gpu, image, timeout_ms),
+                Source::Agent(a) => a.grab(gpu, image, timeout_ms),
+                Source::Gdi(gdi) => grab_gdi(gdi, image, gpu, timeout_ms),
+            }
         };
         if matches!(g, Ok(Grab::New { .. })) {
             self.grabbed = true;

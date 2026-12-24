@@ -2239,7 +2239,7 @@ fn flush_takeover_ctrl(
             Msg::Quality(_) => resync_quality = true,
             Msg::WatchWindows { .. } => resync_watch = true,
             // A focus click supersedes an older monitor selection but is never replayed.
-            Msg::FocusWindow { .. } => pending_select_monitor = None,
+            Msg::FocusWindow { .. } | Msg::FocusWindowEx { .. } => pending_select_monitor = None,
             Msg::SelectMonitor { index } => pending_select_monitor = Some(index),
             Msg::NeedKey { .. } => resync_keyframe = true,
             Msg::Throttle { .. } => {}

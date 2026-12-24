@@ -61,6 +61,8 @@ pub(crate) struct InputUi {
     events: RefCell<UiInputState>,
     /// Buttons whose press recaptured input; their release is not sent either.
     pub(crate) skip_up: Cell<u8>,
+    /// High surrogate pending completion during single-window local IME `WM_CHAR`.
+    pub(crate) ime_surrogate: Cell<Option<u16>>,
 }
 
 impl InputUi {
@@ -68,6 +70,7 @@ impl InputUi {
         Self {
             events: RefCell::default(),
             skip_up: Cell::new(0),
+            ime_surrogate: Cell::new(None),
         }
     }
 }
@@ -503,6 +506,21 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() || super::unlock_dialog::is_active() {
         return false;
     }
+    if super::local_ime_enabled() {
+        // Local IME mode (single-window direction B): let Windows IME compose locally
+        // and send committed text via WM_CHAR -> Msg::TextInput.
+        let local = Mods {
+            ctrl: async_down(VK_CONTROL), alt: async_down(VK_MENU), shift: async_down(VK_SHIFT),
+            win: async_down(VK_LWIN) || async_down(VK_RWIN),
+        };
+        let is_nav_or_mod = matches!(
+            kb.vkCode,
+            0x08 | 0x09 | 0x0D | 0x1B | 0x21..=0x2E | 0x70..=0x87
+        ) || local.ctrl || local.alt || local.win;
+        if !is_nav_or_mod {
+            return false;
+        }
+    }
     let hook_test = win.state.get().is_some_and(|s| s.hook_test);
     if should_skip_hook_event(kb.flags.0, kb.dwExtraInfo, win.input.inject_loop_guard.load(Ordering::Relaxed), hook_test)
         || !active()
@@ -706,6 +724,17 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     }
     if hook_on() {
         return true;
+    }
+    if super::local_ime_enabled() {
+        let mods = Mods {
+            ctrl: down(VK_CONTROL), alt: down(VK_MENU), shift: down(VK_SHIFT),
+            win: down(VK_LWIN) || down(VK_RWIN),
+        };
+        let is_nav_or_mod = matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x21..=0x2E | 0x70..=0x87)
+            || mods.ctrl || mods.alt || mods.win;
+        if !is_nav_or_mod {
+            return false;
+        }
     }
     if vk == u32::from(VK_PACKET.0) {
         return false;

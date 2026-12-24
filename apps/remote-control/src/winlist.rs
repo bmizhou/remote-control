@@ -6,11 +6,11 @@ use std::path::Path;
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, SIZE, WPARAM},
+        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, SIZE},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::{
-                BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap,
+                BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleBitmap,
                 CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
                 GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HALFTONE, HBITMAP, HGDIOBJ,
                 MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
@@ -33,11 +33,11 @@ use windows::{
             WindowsAndMessaging::{
                 BringWindowToTop, DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows,
                 EnumWindows, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, GetClassLongPtrW,
-                GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW,
+                GetClassNameW, GetClientRect, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW,
                 GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-                GetWindowPlacement, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-                PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-                SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_GETICON,
+                GetWindowPlacement, HICON, ICONINFO, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+                PrivateExtractIconsW, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
                 WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
@@ -743,23 +743,95 @@ pub fn capture_window_thumb_png_if_changed(hwnd_raw: u64, prev_hash: Option<u64>
 }
 
 
-unsafe fn query_window_hicon(hwnd: HWND) -> HICON {
+/// Cached geometry of a single-window capture target and its placement inside
+/// the fixed encoder canvas. Updated only on low-frequency health ticks
+/// (>= 300 ms), never inside the 60 Hz capture callback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureTargetRect {
+    /// Physical desktop left/top of the target window visible area.
+    pub left: i32,
+    pub top: i32,
+    /// Target window visible width/height (px).
+    pub width: u32,
+    pub height: u32,
+    /// Fixed encoder canvas texture dimensions (px).
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    /// Placement of the captured window image inside the encoder canvas (px).
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub valid: bool,
+}
+
+/// Brings `hwnd_raw` to foreground gently without `AttachThreadInput` or
+/// synchronous cross-process messages. Used when the controller actively clicks
+/// inside the target window's client area while it is occluded.
+pub fn gentle_bring_to_front(hwnd_raw: u64) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let _ = crate::desktop::follow();
+    let hwnd = HWND(hwnd_raw as usize as *mut _);
     unsafe {
-        for kind in [ICON_BIG as usize, ICON_SMALL2 as usize] {
-            let mut res: usize = 0;
-            let sent = SendMessageTimeoutW(
-                hwnd,
-                WM_GETICON,
-                WPARAM(kind),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                120,
-                Some(&mut res),
-            );
-            if sent.0 != 0 && res != 0 {
-                return HICON(res as *mut _);
-            }
+        if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
         }
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
+/// Message-free check whether physical screen point `(x, y)` lies inside the
+/// client area of `hwnd_raw` (uses only `GetClientRect` + `ClientToScreen`,
+/// never `SendMessage`/`WM_NCHITTEST`). Returning `false` blocks dragging or
+/// resizing the target window by clicking its title bar or borders.
+pub fn is_point_in_client_area(hwnd_raw: u64, x: i32, y: i32) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let _ = crate::desktop::follow();
+    let hwnd = HWND(hwnd_raw as usize as *mut _);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut cr = RECT::default();
+        if GetClientRect(hwnd, &mut cr).is_err() || cr.right <= cr.left || cr.bottom <= cr.top {
+            return false;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return false;
+        }
+        let left = origin.x;
+        let top = origin.y;
+        let right = left + (cr.right - cr.left);
+        let bottom = top + (cr.bottom - cr.top);
+        x >= left && x < right && y >= top && y < bottom
+    }
+}
+
+/// Returns the monitor index containing `hwnd_raw` without touching its Z-order,
+/// size, or position. Used by single-window mode (`FocusWindowEx`).
+pub fn window_monitor_index(hwnd_raw: u64, monitors: &[MonitorDesc]) -> Option<u8> {
+    if !is_window_capturable(hwnd_raw) {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as usize as *mut _);
+    window_capture_rect(hwnd_raw)
+        .or_else(|| window_rect(hwnd, false))
+        .map(|r| monitor_for_rect(&r, monitors))
+}
+
+unsafe fn query_window_hicon(hwnd: HWND) -> HICON {
+    // Message-free only: never send WM_GETICON across processes (anti-detection red line).
+    unsafe {
         for idx in [GCLP_HICON, GCLP_HICONSM] {
             let ptr = GetClassLongPtrW(hwnd, idx);
             if ptr != 0 {

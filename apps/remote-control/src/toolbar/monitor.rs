@@ -256,86 +256,162 @@ pub(super) fn append_other_windows(
     } else {
         Vec::new()
     };
-    if other_wins.is_empty() {
-        return;
-    }
-    *y += px(4);
-    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y: *y });
-    *y += px(5);
-    let wh_h = px(24);
-    elems.push(MonElem::Text {
-        r: rect(pad + px(8), *y, w - pad - px(8), *y + wh_h),
-        text: tr("其他屏的窗口（点选拉到此屏）", "Other displays (click to pull here)").into(),
-        color: pal.text3,
-        center: false,
-        font: MonFont::Small,
-    });
-    *y += wh_h;
-
-    let icon_cx = pad + px(16);
-    let text_l = pad + px(33);
-    for win in other_wins {
-        let rh = px(32);
-        elems.push(MonElem::Button {
-            r: rect(pad, *y, w - pad, *y + rh),
-            radius: px(8),
-            text: String::new(),
-            action: MonAction::PullWindow(win.hwnd),
-            style: BtnStyle::Row,
-            active: false,
-            disabled: false,
-            font: MonFont::Regular,
-        });
-        elems.push(MonElem::ActionIcon {
-            cx: icon_cx,
-            cy: *y + rh / 2,
-            kind: ActionIconKind::PullWindow,
-            color: pal.link,
-        });
-        let src_name = names.get(win.monitor as usize).map(String::as_str).unwrap_or("");
-        let pill_w = if src_name.is_empty() { 0 } else { c.text_width(src_name, fonts.tiny) + px(14) };
-        let text_r = if pill_w > 0 {
-            let th = px(18);
-            let pl = w - pad - px(8) - pill_w;
-            let pt = *y + (rh - th) / 2;
-            elems.push(MonElem::Fill {
-                r: rect(pl, pt, pl + pill_w, pt + th),
-                radius: th / 2,
-                fill: Some(pal.tag_host_bg),
-                outline: None,
-            });
-            elems.push(MonElem::Text {
-                r: rect(pl, pt, pl + pill_w, pt + th),
-                text: src_name.into(),
-                color: pal.text2,
-                center: true,
-                font: MonFont::Tiny,
-            });
-            pl - px(10)
-        } else {
-            w - pad - px(8)
-        };
-        let app = if win.app_name.is_empty() { win.title.as_str() } else { win.app_name.as_str() };
-        let app_w = c.text_width(app, fonts.regular);
-        let show_sub = !win.title.is_empty() && win.title != app;
-        let app_r = if show_sub { (text_l + app_w + 2).min(text_r) } else { text_r };
+    if !other_wins.is_empty() {
+        *y += px(4);
+        elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y: *y });
+        *y += px(5);
+        let wh_h = px(24);
         elems.push(MonElem::Text {
-            r: rect(text_l, *y, app_r, *y + rh),
-            text: app.into(),
-            color: pal.text,
+            r: rect(pad + px(8), *y, w - pad - px(8), *y + wh_h),
+            text: tr("其他屏的窗口（点选拉到此屏）", "Other displays (click to pull here)").into(),
+            color: pal.text3,
             center: false,
-            font: MonFont::Regular,
+            font: MonFont::Small,
         });
-        if show_sub && app_r + px(24) < text_r {
-            elems.push(MonElem::Text {
-                r: rect(app_r + px(6), *y, text_r, *y + rh),
-                text: win.title.clone(),
-                color: pal.text2,
-                center: false,
-                font: MonFont::Small,
+        *y += wh_h;
+
+        let icon_cx = pad + px(16);
+        let text_l = pad + px(33);
+        for win in other_wins {
+            let rh = px(32);
+            elems.push(MonElem::Button {
+                r: rect(pad, *y, w - pad, *y + rh),
+                radius: px(8),
+                text: String::new(),
+                action: MonAction::PullWindow(win.hwnd),
+                style: BtnStyle::Row,
+                active: false,
+                disabled: false,
+                font: MonFont::Regular,
             });
+            elems.push(MonElem::ActionIcon {
+                cx: icon_cx,
+                cy: *y + rh / 2,
+                kind: ActionIconKind::PullWindow,
+                color: pal.link,
+            });
+            let src_name = names.get(win.monitor as usize).map(String::as_str).unwrap_or("");
+            let pill_w = if src_name.is_empty() { 0 } else { c.text_width(src_name, fonts.tiny) + px(14) };
+            let text_r = if pill_w > 0 {
+                let th = px(18);
+                let pl = w - pad - px(8) - pill_w;
+                let pt = *y + (rh - th) / 2;
+                elems.push(MonElem::Fill {
+                    r: rect(pl, pt, pl + pill_w, pt + th),
+                    radius: th / 2,
+                    fill: Some(pal.tag_host_bg),
+                    outline: None,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(pl, pt, pl + pill_w, pt + th),
+                    text: src_name.into(),
+                    color: pal.text2,
+                    center: true,
+                    font: MonFont::Tiny,
+                });
+                pl - px(10)
+            } else {
+                w - pad - px(8)
+            };
+            let app = if win.app_name.is_empty() { win.title.as_str() } else { win.app_name.as_str() };
+            let app_w = c.text_width(app, fonts.regular);
+            let show_sub = !win.title.is_empty() && win.title != app;
+            let app_r = if show_sub { (text_l + app_w + 2).min(text_r) } else { text_r };
+            elems.push(MonElem::Text {
+                r: rect(text_l, *y, app_r, *y + rh),
+                text: app.into(),
+                color: pal.text,
+                center: false,
+                font: MonFont::Regular,
+            });
+            if show_sub && app_r + px(24) < text_r {
+                elems.push(MonElem::Text {
+                    r: rect(app_r + px(6), *y, text_r, *y + rh),
+                    text: win.title.clone(),
+                    color: pal.text2,
+                    center: false,
+                    font: MonFont::Small,
+                });
+            }
+            *y += rh;
         }
-        *y += rh;
+    }
+
+    // Single-window remote control entry (available on both single- and multi-monitor hosts).
+    let sw_wins: Vec<&WindowDesc> = if !is_detached && look.input {
+        look.windows
+            .iter()
+            .filter(|win| !win.minimized && !win.title.is_empty())
+            .take(8)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let in_sw = window::is_single_window();
+    if in_sw || !sw_wins.is_empty() {
+        *y += px(4);
+        elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y: *y });
+        *y += px(5);
+        let wh_h = px(24);
+        elems.push(MonElem::Text {
+            r: rect(pad + px(8), *y, w - pad - px(8), *y + wh_h),
+            text: tr("单窗口远控（点选进入）", "Single-window mode (click to focus)").into(),
+            color: pal.text3,
+            center: false,
+            font: MonFont::Small,
+        });
+        *y += wh_h;
+        if in_sw {
+            let rh = px(30);
+            elems.push(MonElem::Button {
+                r: rect(pad, *y, w - pad, *y + rh),
+                radius: px(8),
+                text: tr("退出单窗口（切回整桌面）", "Return to full desktop").into(),
+                action: MonAction::ExitSingleWindow,
+                style: BtnStyle::Row,
+                active: true,
+                disabled: false,
+                font: MonFont::Regular,
+            });
+            *y += rh + px(2);
+        }
+        let active_hwnd = window::single_window_state().hwnd;
+        let text_l = pad + px(14);
+        let text_r = w - pad - px(10);
+        for win in sw_wins {
+            let rh = px(30);
+            elems.push(MonElem::Button {
+                r: rect(pad, *y, w - pad, *y + rh),
+                radius: px(8),
+                text: String::new(),
+                action: MonAction::ControlWindow(win.hwnd, win.app_key.clone()),
+                style: BtnStyle::Row,
+                active: active_hwnd == win.hwnd,
+                disabled: false,
+                font: MonFont::Regular,
+            });
+            let app = if win.app_name.is_empty() { win.title.as_str() } else { win.app_name.as_str() };
+            let app_w = c.text_width(app, fonts.regular);
+            let show_sub = !win.title.is_empty() && win.title != app;
+            let app_r = if show_sub { (text_l + app_w + 2).min(text_r) } else { text_r };
+            elems.push(MonElem::Text {
+                r: rect(text_l, *y, app_r, *y + rh),
+                text: app.into(),
+                color: pal.text,
+                center: false,
+                font: MonFont::Regular,
+            });
+            if show_sub && app_r + px(20) < text_r {
+                elems.push(MonElem::Text {
+                    r: rect(app_r + px(6), *y, text_r, *y + rh),
+                    text: win.title.clone(),
+                    color: pal.text2,
+                    center: false,
+                    font: MonFont::Small,
+                });
+            }
+            *y += rh;
+        }
     }
 }
 

@@ -1565,7 +1565,9 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
     append_other_windows(c, fonts, &mut elems, px, pal, pad, w, &mut y, look, &row_names, is_detached);
 
     // Footer shortcut hint
-    y += px(4);
+    y += px(6);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+    y += px(5);
     let ft_txt = tr("Ctrl+Alt+Shift+→ 切到下一块", "Ctrl+Alt+Shift+→ Next display");
     elems.push(MonElem::Text {
         r: rect(pad + px(10), y, w - pad - px(10), y + px(18)),

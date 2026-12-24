@@ -427,11 +427,34 @@ pub(super) fn update_single_window_icon(hwnd: HWND) {
             }
             let old = SelectObject(dc, HGDIOBJ(color_bmp.0));
             let _ = DrawIconEx(dc, 0, 0, base, size, size, 0, None, DI_NORMAL);
-            // Alpha-blend remote app icon at 62% size anchored to bottom-right corner.
-            let bsz = ((size as f32 * 0.62).round() as i32).clamp(8, size);
+            // Alpha-blend remote app icon at 70% size anchored to bottom-right corner
+            // with a subtle dark backing disc/rounded pad so it stands out on any taskbar.
+            let bsz = ((size as f32 * 0.70).round() as i32).clamp(10, size);
             let ox = size - bsz;
             let oy = size - bsz;
             let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
+            let pad = (size / 16).max(1);
+            let bl = (ox - pad).max(0);
+            let bt = (oy - pad).max(0);
+            for dy in bt..size {
+                for dx in bl..size {
+                    let di = ((dy * size + dx) * 4) as usize;
+                    let sa = 0.55f32;
+                    let da = dst[di + 3] as f32 / 255.0;
+                    let out_a = sa + da * (1.0 - sa);
+                    if out_a > 0.001 {
+                        let blend = |sc: u8, dc_v: u8| -> u8 {
+                            ((sc as f32 * sa + dc_v as f32 * da * (1.0 - sa)) / out_a)
+                                .round()
+                                .clamp(0.0, 255.0) as u8
+                        };
+                        dst[di] = blend(28, dst[di]);
+                        dst[di + 1] = blend(24, dst[di + 1]);
+                        dst[di + 2] = blend(22, dst[di + 2]);
+                        dst[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
             for dy in 0..bsz {
                 for dx in 0..bsz {
                     let sx = (dx as u32 * bw / bsz as u32).min(bw - 1);
@@ -474,8 +497,11 @@ pub(super) fn update_single_window_icon(hwnd: HWND) {
             icon
         }
     };
-    let big = make_badged(48);
-    let small = make_badged(16);
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let big_sz = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXICON, dpi) }.clamp(32, 64);
+    let small_sz = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.clamp(16, 32);
+    let big = make_badged(big_sz);
+    let small = make_badged(small_sz);
     if !big.is_invalid() {
         prev.0 = big.0 as isize;
         unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize))); }

@@ -412,7 +412,12 @@ pub fn set_app_icon(app_key: String, png: Vec<u8>) {
     let matches_active = {
         let mut icons = win.displays.roster.app_icons.lock().unwrap();
         icons.insert(app_key.clone(), png);
-        let sw = win.displays.roster.single_window.lock().unwrap();
+        let mut sw = win.displays.roster.single_window.lock().unwrap();
+        if sw.hwnd != 0 && sw.app_key.is_empty() {
+            if let Some(desc) = win.displays.roster.remote_windows.lock().unwrap().iter().find(|w| w.hwnd == sw.hwnd) {
+                sw.app_key = desc.app_key.clone();
+            }
+        }
         sw.hwnd != 0 && sw.app_key == app_key
     };
     if matches_active {

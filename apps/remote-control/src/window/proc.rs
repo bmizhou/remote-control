@@ -121,6 +121,27 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
     }
     match msg {
+        WM_NCHITTEST => {
+            // In frameless single-window mode, let the parent window handle all 8-edge
+            // resize hit-tests so the edge never leaks into the remote app's cursor.
+            if super::is_single_window() && !fullscreen() && !unsafe { IsZoomed(super::hwnd()) }.as_bool() {
+                let mut p = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut p);
+                    let mut c = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut c);
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let min_b = (8 * dpi as i32 + 48) / 96;
+                    let border = (GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi))
+                        .max(min_b);
+                    if p.x < border || p.x >= c.right - border || p.y < border || p.y >= c.bottom - border {
+                        return LRESULT(HTTRANSPARENT as isize);
+                    }
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_INPUT => {
             game_mouse::raw(lparam);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -316,11 +337,41 @@ fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
             return def;
         }
         let _ = ScreenToClient(hwnd, &mut p);
-        let dpi = GetDpiForWindow(hwnd);
-        let border = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let base_border = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
         let is_sw = super::is_single_window();
+        let border = if is_sw {
+            base_border.max((8 * dpi as i32 + 48) / 96)
+        } else {
+            base_border
+        };
         let cap_hit = (!is_sw && p.y < caption_px(hwnd)).then(|| crate::toolbar::caption_hit(p.x, p.y));
-        if p.y < border && !IsZoomed(hwnd).as_bool() {
+        if is_sw && !IsZoomed(hwnd).as_bool() {
+            let mut c = RECT::default();
+            let _ = GetClientRect(hwnd, &mut c);
+            let corner = border * 2;
+            let left = p.x < border;
+            let right = p.x >= c.right - border;
+            let top = p.y < border;
+            let bottom = p.y >= c.bottom - border;
+            let ht = match (left, right, top, bottom) {
+                (true, _, true, _) | (_, _, true, _) if p.x < corner => HTTOPLEFT,
+                (_, true, true, _) | (_, _, true, _) if p.x >= c.right - corner => HTTOPRIGHT,
+                (_, _, true, _) => HTTOP,
+                (true, _, _, true) | (_, _, _, true) if p.x < corner => HTBOTTOMLEFT,
+                (_, true, _, true) | (_, _, _, true) if p.x >= c.right - corner => HTBOTTOMRIGHT,
+                (_, _, _, true) => HTBOTTOM,
+                (true, _, _, _) if p.y < corner => HTTOPLEFT,
+                (true, _, _, _) if p.y >= c.bottom - corner => HTBOTTOMLEFT,
+                (true, _, _, _) => HTLEFT,
+                (_, true, _, _) if p.y < corner => HTTOPRIGHT,
+                (_, true, _, _) if p.y >= c.bottom - corner => HTBOTTOMRIGHT,
+                (_, true, _, _) => HTRIGHT,
+                _ => HTCLIENT,
+            };
+            return LRESULT(ht as isize);
+        }
+        if p.y < base_border && !IsZoomed(hwnd).as_bool() {
             if let Some(ht) = cap_hit {
                 if ht == HTCLIENT {
                     return LRESULT(HTCLIENT as isize);

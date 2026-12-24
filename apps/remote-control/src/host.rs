@@ -1355,9 +1355,8 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
             if !sent_icons.contains(&win.app_key) {
                 if let Some(png) = crate::winlist::extract_app_icon_png(win.hwnd) {
                     sent_icons.insert(win.app_key.clone());
-                    if aux_out.send((generation, Msg::AppIcon { app_key: win.app_key.clone(), png })).is_err() {
-                        return;
-                    }
+                    // Never kill window-list watching when a viewer does not consume STREAM_AUX.
+                    let _ = aux_out.send((generation, Msg::AppIcon { app_key: win.app_key.clone(), png }));
                 }
             }
         }
@@ -1390,23 +1389,19 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
                     continue;
                 }
                 #[cfg(windows)]
-                if let Some((h, png)) = crate::winlist::capture_window_thumb_png_if_changed(
-                    win.hwnd,
-                    thumb_hashes.get(&win.hwnd).copied(),
-                ) {
-                    thumb_hashes.insert(win.hwnd, h);
-                    if aux_out.send((generation, Msg::WindowThumb { hwnd: win.hwnd, png })).is_err() {
-                        return;
+                    if let Some((h, png)) = crate::winlist::capture_window_thumb_png_if_changed(
+                        win.hwnd,
+                        thumb_hashes.get(&win.hwnd).copied(),
+                    ) {
+                        thumb_hashes.insert(win.hwnd, h);
+                        let _ = aux_out.send((generation, Msg::WindowThumb { hwnd: win.hwnd, png }));
                     }
-                }
                 #[cfg(not(windows))]
                 if let Some(png) = crate::winlist::capture_window_thumb_png(win.hwnd) {
                     let h = fnv64(&png);
                     if thumb_hashes.get(&win.hwnd) != Some(&h) {
                         thumb_hashes.insert(win.hwnd, h);
-                        if aux_out.send((generation, Msg::WindowThumb { hwnd: win.hwnd, png })).is_err() {
-                            return;
-                        }
+                        let _ = aux_out.send((generation, Msg::WindowThumb { hwnd: win.hwnd, png }));
                     }
                 }
             }
@@ -2873,6 +2868,14 @@ async fn control_loop(
                         sh.target_window_strict.store(true, Ordering::Release);
                         sh.target_window.store(hwnd, Ordering::Release);
                         sh.target_window_changed.store(true, Ordering::Release);
+                        // Send the focused window's app icon directly on the control stream
+                        // so desktop viewers (which don't read STREAM_AUX) always get it.
+                        #[cfg(windows)]
+                        if let Some(desc) = list.iter().find(|w| w.hwnd == hwnd)
+                            && let Some(png) = crate::winlist::extract_app_icon_png(hwnd)
+                        {
+                            let _ = wtx.send(Msg::AppIcon { app_key: desc.app_key.clone(), png });
+                        }
                         match select_monitor(sh, mon_idx) {
                             Ok(true) => {
                                 log!(

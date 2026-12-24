@@ -95,19 +95,21 @@ pub fn dismiss() -> bool {
             with(|s| start_animation(hwnd, s));
         }
     }
-    if closed {
+    let winbar_closed = winbar::dismiss();
+    if closed || winbar_closed {
         window::release_mouse_capture();
-        if stop_win_watch {
+        if closed && stop_win_watch {
             window::request_remote_windows(false);
         }
         changed();
     }
-    closed
+    closed || winbar_closed
 }
 
 /// Whether any title-bar / floating-bar popup is currently open.
 pub fn has_popup() -> bool {
     with(|s| s.stats || s.menu || s.audio_menu || s.monitor_menu || s.more_menu).unwrap_or(false)
+        || winbar::has_popup()
 }
 
 pub fn on_no_display_changed(on: bool) {
@@ -400,6 +402,9 @@ fn stats_changed() {
         if !full && bar_changed && !owner.0.is_null() {
             invalidate_caption(owner);
         }
+    }
+    if window::is_single_window() {
+        winbar::on_stats();
     }
 }
 

@@ -197,6 +197,16 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
             }
         }
+        0x010D => {
+            // WM_IME_STARTCOMPOSITION
+            super::set_ime_composing(true);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        0x010E => {
+            // WM_IME_ENDCOMPOSITION
+            super::set_ime_composing(false);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_CHAR => {
             if crate::toolbar::wants_keyboard() {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
@@ -264,6 +274,8 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
         }
         WM_KILLFOCUS => {
+            super::set_ime_composing(false);
+            native_ctx.input.ime_surrogate.set(None);
             set_focused(false);
             release_on_focus_loss();
             native_ctx.input.skip_up.set(0);
@@ -442,6 +454,16 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             crate::toolbar::paint_caption(hwnd);
         }
         WM_ERASEBKGND => return LRESULT(1),
+        0x010D => {
+            // WM_IME_STARTCOMPOSITION
+            super::set_ime_composing(true);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        0x010E => {
+            // WM_IME_ENDCOMPOSITION
+            super::set_ime_composing(false);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_CHAR => {
             if crate::toolbar::wants_keyboard() {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {

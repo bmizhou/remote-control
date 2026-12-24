@@ -549,6 +549,18 @@ pub(super) fn look_bar() -> Look {
     }
 }
 
+pub(super) fn stats_snapshot() -> (Tone, String, Vec<(String, String)>, bool) {
+    let win = crate::window::current_instance();
+    let i = win.toolbar.info.lock().unwrap();
+    let badge = if i.badge.is_empty() {
+        tr("正在连接…", "Connecting…").to_string()
+    } else {
+        i.badge.clone()
+    };
+    let hold = win.toolbar.hold.load(Ordering::Relaxed);
+    (i.tone, badge, i.rows.clone(), hold)
+}
+
 pub(super) fn look() -> Look {
     let win = crate::window::current_instance();
     let i = win.toolbar.info.lock().unwrap();

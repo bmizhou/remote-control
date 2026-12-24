@@ -247,6 +247,7 @@ pub(super) fn remove_hook() {
         ui.pending_surrogate = None;
         ui.hook.take()
     } {
+        super::set_ime_composing(false);
         unsafe {
             let _ = UnhookWindowsHookEx(h);
         }
@@ -509,6 +510,9 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     if super::local_ime_enabled() {
         // Local IME mode (single-window direction B): let Windows IME compose locally
         // and send committed text via WM_CHAR -> Msg::TextInput.
+        if super::ime_composing() {
+            return false;
+        }
         let local = Mods {
             ctrl: async_down(VK_CONTROL), alt: async_down(VK_MENU), shift: async_down(VK_SHIFT),
             win: async_down(VK_LWIN) || async_down(VK_RWIN),
@@ -722,10 +726,10 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if was_shortcut {
         return true;
     }
-    if hook_on() {
-        return true;
-    }
     if super::local_ime_enabled() {
+        if super::ime_composing() {
+            return false;
+        }
         let mods = Mods {
             ctrl: down(VK_CONTROL), alt: down(VK_MENU), shift: down(VK_SHIFT),
             win: down(VK_LWIN) || down(VK_RWIN),
@@ -735,6 +739,9 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
         if !is_nav_or_mod {
             return false;
         }
+    }
+    if hook_on() {
+        return true;
     }
     if vk == u32::from(VK_PACKET.0) {
         return false;

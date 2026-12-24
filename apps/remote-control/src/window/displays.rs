@@ -45,7 +45,7 @@ impl Default for SingleWindowState {
             active_mode: crate::proto::WIN_CAP_AUTO,
             src_w: 0,
             src_h: 0,
-            local_ime: false,
+            local_ime: true,
         }
     }
 }
@@ -59,6 +59,8 @@ struct DisplayState {
     remote_windows: Mutex<Vec<WindowDesc>>,
     /// Single-window mode state (hwnd == 0 means full desktop mode).
     single_window: Mutex<SingleWindowState>,
+    /// True while the local Windows IME has an active composition window.
+    ime_composing: AtomicBool,
     /// Cached PNG app icons pushed by the host (`Msg::AppIcon`), keyed by `app_key`.
     app_icons: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
     /// Host virtual display driver status (`VDRIVER_*`, error message).
@@ -82,8 +84,9 @@ impl DisplayState {
                 active_mode: crate::proto::WIN_CAP_AUTO,
                 src_w: 0,
                 src_h: 0,
-                local_ime: false,
+                local_ime: true,
             }),
+            ime_composing: AtomicBool::new(false),
             app_icons: Mutex::new(std::collections::BTreeMap::new()),
             vdriver: Mutex::new((VDRIVER_NOT_INSTALLED, String::new())),
             vdisp_err: Mutex::new(None),
@@ -401,9 +404,22 @@ pub fn local_ime_enabled() -> bool {
     sw.hwnd != 0 && sw.local_ime
 }
 
+pub fn ime_composing() -> bool {
+    let win = crate::window::current_instance();
+    win.displays.roster.ime_composing.load(Ordering::Acquire)
+}
+
+pub fn set_ime_composing(on: bool) {
+    let win = crate::window::current_instance();
+    win.displays.roster.ime_composing.store(on, Ordering::Release);
+}
+
 pub fn set_local_ime(on: bool) {
     let win = crate::window::current_instance();
     win.displays.roster.single_window.lock().unwrap().local_ime = on;
+    if !on {
+        win.displays.roster.ime_composing.store(false, Ordering::Release);
+    }
     crate::toolbar::refresh();
 }
 
@@ -488,9 +504,15 @@ pub fn on_single_window_capture_state(hwnd_raw: u64, active_mode: u8, requested_
         if hwnd_raw == 0 {
             sw.app_key.clear();
             sw.local_ime = false;
-        } else if sw.app_key.is_empty() {
-            if let Some(desc) = win.displays.roster.remote_windows.lock().unwrap().iter().find(|w| w.hwnd == hwnd_raw) {
-                sw.app_key = desc.app_key.clone();
+            win.displays.roster.ime_composing.store(false, Ordering::Release);
+        } else {
+            if !was {
+                sw.local_ime = true;
+            }
+            if sw.app_key.is_empty() {
+                if let Some(desc) = win.displays.roster.remote_windows.lock().unwrap().iter().find(|w| w.hwnd == hwnd_raw) {
+                    sw.app_key = desc.app_key.clone();
+                }
             }
         }
         (was, prev_hwnd != hwnd_raw)

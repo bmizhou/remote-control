@@ -639,6 +639,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             if super::ui_ctx().local.pending_reveal.get().is_none() { save_current_window_pref(hwnd); }
             super::set_boss_window_prop(hwnd, false);
             super::hotkey_win::clear_window_profile(hwnd);
+            super::placement::reset_window_aumid_cache();
             clear_window_props(hwnd);
             remove_hook();
             *win.resize_wake.lock().unwrap() = None;

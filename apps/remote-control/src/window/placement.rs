@@ -38,6 +38,8 @@ pub(super) struct PlacementState {
     in_single_window: std::sync::atomic::AtomicBool,
     /// Cached base/overlay HICON handles for cleanup on mode switch or close.
     overlay_icons: Mutex<(isize, isize)>,
+    /// Last HWND value applied to `PKEY_AppUserModel_ID` (avoids redundant shell updates).
+    aumid_hwnd: std::sync::atomic::AtomicU64,
 }
 
 impl PlacementState {
@@ -47,6 +49,7 @@ impl PlacementState {
             full_wp: Mutex::new(None),
             in_single_window: std::sync::atomic::AtomicBool::new(false),
             overlay_icons: Mutex::new((0, 0)),
+            aumid_hwnd: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -325,10 +328,109 @@ pub(super) fn apply_single_window_layout_on_ui(hwnd: HWND, mode_changed: bool) {
             }
         }
     }
+    update_window_aumid(hwnd, sw.hwnd);
     update_single_window_icon(hwnd);
     place_picture(hwnd);
     super::invalidate_caption(hwnd);
     crate::toolbar::winbar::sync();
+}
+
+pub(super) fn reset_window_aumid_cache() {
+    crate::window::current_instance()
+        .placement
+        .aumid_hwnd
+        .store(0, std::sync::atomic::Ordering::Release);
+}
+
+/// Assigns an independent taskbar group ID (`PKEY_AppUserModel_ID`) while in
+/// single-window mode (`App.Win.<peerId>.<hwndHex>`) so Windows never merges
+/// the remote window button under the lobby window's icon. Clears it on exit.
+fn update_window_aumid(hwnd: HWND, sw_hwnd: u64) {
+    use windows::{
+        Win32::System::{
+            Com::{CoTaskMemAlloc, CoTaskMemFree},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        },
+        core::{GUID, HRESULT, s, w},
+    };
+
+    #[repr(C)]
+    struct PropKey {
+        fmtid: GUID,
+        pid: u32,
+    }
+    #[repr(C)]
+    struct RawPropVariant {
+        vt: u16,
+        reserved1: u16,
+        reserved2: u16,
+        reserved3: u16,
+        ptr: *mut u16,
+        pad: u64,
+    }
+    type ShGetPropStoreFn = unsafe extern "system" fn(
+        HWND,
+        *const GUID,
+        *mut *mut *const usize,
+    ) -> HRESULT;
+    type ReleaseFn = unsafe extern "system" fn(*mut *const usize) -> u32;
+    type SetValueFn = unsafe extern "system" fn(*mut *const usize, *const PropKey, *const RawPropVariant) -> HRESULT;
+    type CommitFn = unsafe extern "system" fn(*mut *const usize) -> HRESULT;
+
+    const IID_IPROPERTY_STORE: GUID = GUID::from_u128(0x886d8eeb_8cf2_4446_8d02_cdba1dbdcf99);
+    const PKEY_APP_USER_MODEL_ID: PropKey = PropKey {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    };
+    const VT_EMPTY: u16 = 0;
+    const VT_LPWSTR: u16 = 31;
+
+    let win = crate::window::current_instance();
+    if win.placement.aumid_hwnd.load(std::sync::atomic::Ordering::Acquire) == sw_hwnd {
+        return;
+    }
+
+    unsafe {
+        let Ok(shell32) = GetModuleHandleW(w!("shell32.dll")) else { return };
+        let Some(proc_addr) = GetProcAddress(shell32, s!("SHGetPropertyStoreForWindow")) else { return };
+        let get_store: ShGetPropStoreFn = std::mem::transmute(proc_addr);
+        let mut store: *mut *const usize = std::ptr::null_mut();
+        if get_store(hwnd, &IID_IPROPERTY_STORE, &mut store).is_err() || store.is_null() {
+            return;
+        }
+        let vtbl = *store;
+        let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+        let set_value: SetValueFn = std::mem::transmute(*vtbl.add(6));
+        let commit: CommitFn = std::mem::transmute(*vtbl.add(7));
+
+        let applied = if sw_hwnd == 0 {
+            let empty = RawPropVariant { vt: VT_EMPTY, reserved1: 0, reserved2: 0, reserved3: 0, ptr: std::ptr::null_mut(), pad: 0 };
+            set_value(store, &PKEY_APP_USER_MODEL_ID, &empty).is_ok() && commit(store).is_ok()
+        } else {
+            let peer = crate::quality::current_device_id()
+                .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "peer".to_string());
+            let aumid = format!("App.Win.{peer}.{sw_hwnd:x}");
+            let mut wide: Vec<u16> = aumid.encode_utf16().collect();
+            wide.push(0);
+            let byte_len = wide.len() * size_of::<u16>();
+            let mem = CoTaskMemAlloc(byte_len) as *mut u16;
+            if mem.is_null() {
+                false
+            } else {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), mem, wide.len());
+                let pv = RawPropVariant { vt: VT_LPWSTR, reserved1: 0, reserved2: 0, reserved3: 0, ptr: mem, pad: 0 };
+                let ok = set_value(store, &PKEY_APP_USER_MODEL_ID, &pv).is_ok() && commit(store).is_ok();
+                CoTaskMemFree(Some(mem.cast()));
+                ok
+            }
+        };
+        let _ = release(store);
+        if applied {
+            win.placement.aumid_hwnd.store(sw_hwnd, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// Locks local window aspect ratio (`src_w:src_h`) during `WM_SIZING` in

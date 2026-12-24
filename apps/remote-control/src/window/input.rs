@@ -63,6 +63,8 @@ pub(crate) struct InputUi {
     pub(crate) skip_up: Cell<u8>,
     /// High surrogate pending completion during single-window local IME `WM_CHAR`.
     pub(crate) ime_surrogate: Cell<Option<u16>>,
+    /// Last click anchor in picture client coordinates for local IME popups.
+    pub(crate) ime_anchor: Cell<Option<(i32, i32)>>,
 }
 
 impl InputUi {
@@ -71,7 +73,110 @@ impl InputUi {
             events: RefCell::default(),
             skip_up: Cell::new(0),
             ime_surrogate: Cell::new(None),
+            ime_anchor: Cell::new(None),
         }
+    }
+}
+
+/// Records the local click anchor in `picture` client coordinates and moves the
+/// IME composition/candidate windows there when single-window local IME is on.
+pub(super) fn set_ime_anchor(hwnd: HWND, x: i32, y: i32) {
+    crate::window::ui_ctx().input.ime_anchor.set(Some((x, y)));
+    if super::local_ime_enabled() {
+        update_ime_pos(hwnd);
+    }
+}
+
+/// Positions the Windows IME composition and candidate windows near the last
+/// clicked point (or the window center if none was recorded yet) so they never
+/// jump to `(0, 0)` on a plain custom viewer window.
+pub(super) fn update_ime_pos(hwnd: HWND) {
+    use std::sync::OnceLock;
+    use windows::{
+        Win32::{
+            System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+            UI::HiDpi::GetDpiForWindow,
+        },
+        core::{s, w},
+    };
+
+    #[repr(C)]
+    struct CompositionForm {
+        dw_style: u32,
+        pt_current_pos: POINT,
+        rc_area: RECT,
+    }
+    #[repr(C)]
+    struct CandidateForm {
+        dw_index: u32,
+        dw_style: u32,
+        pt_current_pos: POINT,
+        rc_area: RECT,
+    }
+    struct ImmApi {
+        get_context: unsafe extern "system" fn(HWND) -> isize,
+        set_comp_window: unsafe extern "system" fn(isize, *const CompositionForm) -> i32,
+        set_cand_window: unsafe extern "system" fn(isize, *const CandidateForm) -> i32,
+        release_context: unsafe extern "system" fn(HWND, isize) -> i32,
+    }
+    const CFS_POINT: u32 = 0x0002;
+    const CFS_FORCE_POSITION: u32 = 0x0020;
+    const CFS_CANDIDATEPOS: u32 = 0x0040;
+
+    static IMM: OnceLock<Option<ImmApi>> = OnceLock::new();
+    let Some(api) = IMM.get_or_init(|| unsafe {
+        let lib = GetModuleHandleW(w!("imm32.dll"))
+            .or_else(|_| LoadLibraryW(w!("imm32.dll")))
+            .ok()?;
+        Some(ImmApi {
+            get_context: std::mem::transmute(GetProcAddress(lib, s!("ImmGetContext"))?),
+            set_comp_window: std::mem::transmute(GetProcAddress(lib, s!("ImmSetCompositionWindow"))?),
+            set_cand_window: std::mem::transmute(GetProcAddress(lib, s!("ImmSetCandidateWindow"))?),
+            release_context: std::mem::transmute(GetProcAddress(lib, s!("ImmReleaseContext"))?),
+        })
+    }) else {
+        return;
+    };
+
+    let mut rc = RECT::default();
+    let dpi = unsafe {
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        GetDpiForWindow(hwnd).max(96) as i32
+    };
+    let cw = (rc.right - rc.left).max(1);
+    let ch = (rc.bottom - rc.top).max(1);
+    let (raw_x, raw_y) = crate::window::ui_ctx()
+        .input
+        .ime_anchor
+        .get()
+        .filter(|&(x, y)| x >= 0 && y >= 0 && x < cw && y < ch)
+        .unwrap_or((cw / 2, ch / 2));
+    let px = |v: i32| (v * dpi + 48) / 96;
+    let x = raw_x.clamp(px(8), (cw - px(24)).max(px(8)));
+    let y = raw_y.clamp(px(8), (ch - px(32)).max(px(8)));
+    let line_h = px(24);
+
+    unsafe {
+        let himc = (api.get_context)(hwnd);
+        if himc == 0 {
+            return;
+        }
+        let comp = CompositionForm {
+            dw_style: CFS_POINT | CFS_FORCE_POSITION,
+            pt_current_pos: POINT { x, y },
+            rc_area: RECT::default(),
+        };
+        let cand = CandidateForm {
+            dw_index: 0,
+            dw_style: CFS_CANDIDATEPOS,
+            pt_current_pos: POINT { x, y: (y + line_h).min(ch) },
+            rc_area: RECT::default(),
+        };
+        let _ = (api.set_comp_window)(himc, &comp);
+        let _ = (api.set_cand_window)(himc, &cand);
+        let _ = (api.release_context)(hwnd, himc);
     }
 }
 

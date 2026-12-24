@@ -186,6 +186,11 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if crate::toolbar::has_modal_popup() || crate::toolbar::has_popup() {
                 return LRESULT(0);
             }
+            if msg == WM_LBUTTONDOWN {
+                let x = lparam.0 as i16 as i32;
+                let y = (lparam.0 >> 16) as i16 as i32;
+                super::input::set_ime_anchor(hwnd, x, y);
+            }
             button(hwnd, msg, wparam, lparam);
             if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) {
                 return LRESULT(1);
@@ -200,11 +205,21 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         0x010D => {
             // WM_IME_STARTCOMPOSITION
             super::set_ime_composing(true);
+            if super::local_ime_enabled() {
+                super::input::update_ime_pos(hwnd);
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         0x010E => {
             // WM_IME_ENDCOMPOSITION
             super::set_ime_composing(false);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        0x010F => {
+            // WM_IME_COMPOSITION
+            if super::local_ime_enabled() {
+                super::input::update_ime_pos(hwnd);
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_CHAR => {
@@ -457,11 +472,21 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         0x010D => {
             // WM_IME_STARTCOMPOSITION
             super::set_ime_composing(true);
+            if super::local_ime_enabled() {
+                super::input::update_ime_pos(hwnd);
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         0x010E => {
             // WM_IME_ENDCOMPOSITION
             super::set_ime_composing(false);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        0x010F => {
+            // WM_IME_COMPOSITION
+            if super::local_ime_enabled() {
+                super::input::update_ime_pos(hwnd);
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_CHAR => {

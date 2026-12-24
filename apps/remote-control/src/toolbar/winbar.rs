@@ -43,6 +43,7 @@ const BTN_SIZE: i32 = 24;
 const PAD_X: i32 = 6;
 const TIMER_HIDE: usize = 1;
 const AUTO_HIDE_MS: u32 = 3000;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const CMD_AUTO: u32 = 101;
 const CMD_DIRECT: u32 = 102;

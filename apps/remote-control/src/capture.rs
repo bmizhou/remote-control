@@ -672,10 +672,12 @@ impl Capture {
                     Ok(())
                 }),
                 Source::Agent(a) => {
-                    let ring = crop.agent_ring.as_ref().expect("agent ring cached for crop");
-                    a.grab_with(timeout_ms, |slot| {
+                    let ring = crop.agent_ring.take().expect("agent ring cached for crop");
+                    let res = a.grab_with(timeout_ms, |slot| {
                         copy_crop_region(gpu, &ring[slot], image, crop);
-                    })
+                    });
+                    crop.agent_ring = Some(ring);
+                    res
                 }
                 Source::Dxgi { .. } | Source::Gdi(_) => {
                     anyhow::bail!("crop capture requires WGC backend")

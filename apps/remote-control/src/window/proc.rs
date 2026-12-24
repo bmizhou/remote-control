@@ -370,6 +370,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
 
 unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     if let Some(r) = crate::toolbar::caption_mouse(hwnd, msg, wparam, lparam) {
         return r;
     }

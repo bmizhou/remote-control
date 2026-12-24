@@ -60,7 +60,7 @@ struct DisplayState {
     /// Single-window mode state (hwnd == 0 means full desktop mode).
     single_window: Mutex<SingleWindowState>,
     /// Cached PNG app icons pushed by the host (`Msg::AppIcon`), keyed by `app_key`.
-    app_icons: Mutex<HashMap<String, Vec<u8>>>,
+    app_icons: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
     /// Host virtual display driver status (`VDRIVER_*`, error message).
     vdriver: Mutex<(u8, String)>,
     /// Last virtual display error sent by host (`Msg::VirtualDisplayError`).
@@ -84,7 +84,7 @@ impl DisplayState {
                 src_h: 0,
                 local_ime: false,
             }),
-            app_icons: Mutex::new(HashMap::new()),
+            app_icons: Mutex::new(std::collections::BTreeMap::new()),
             vdriver: Mutex::new((VDRIVER_NOT_INSTALLED, String::new())),
             vdisp_err: Mutex::new(None),
             vdisp_memory: Mutex::new(VdisplayMemoryState { supported: false, owned: Vec::new() }),
